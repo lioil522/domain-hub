@@ -184,6 +184,16 @@ export async function getRdapExpiryCacheBatch(db: D1Database, domains: string[])
 
 // ===== 配额缓存 =====
 
+/** Merge into the live array. Another account's observations or a concurrent
+ * rename must not be undone by a quota response that took longer to arrive. */
+export function quotaObservationUpdate(id: number, entry: Record<string, unknown> | null, fence: { sql: string; bindings: unknown[] }) {
+  return { sql: `UPDATE cache SET value=(SELECT json_group_array(json(item)) FROM (SELECT item FROM (
+    SELECT value item FROM json_each(cache.value) WHERE CAST(json_extract(value,'$.account_id') AS INTEGER)<>? UNION ALL
+    SELECT json_set(?,'$.alias',alias) FROM accounts WHERE id=? AND ?) ORDER BY json_extract(item,'$.account_id')))
+    WHERE key='api_cache:quota' AND json_valid(value) AND json_type(value)='array' AND ${fence.sql}`,
+    bindings: [id, JSON.stringify(entry), id, entry ? 1 : 0, ...fence.bindings] };
+}
+
 /**
  * 读取配额缓存数组；缓存不存在或内容损坏时返回 null
  */

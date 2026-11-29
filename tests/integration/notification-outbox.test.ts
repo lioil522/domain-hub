@@ -336,6 +336,35 @@ test("notification commit outage after an upstream renewal preserves attempting 
   assert.equal(data.posts(), 1);
   assert.equal((await data.outbox.list()).length, 1);
 });
+
+for (const point of ["after claim", "positive reply", "negative reply"] as const) {
+  test(`daily renewal crossing a rebind (${point}) retains the uncertain journal and emits no delivery`, async t => {
+    const data = await renewingData(t), { manager } = data;
+    const rebind = async () => {
+      await manager.executeRaw("UPDATE accounts SET api_key='replacement-key' WHERE id=1");
+      await manager.executeRaw("UPDATE domains_cache SET expires_at='2038-01-02' WHERE account_id=1");
+    };
+    let sent = 0;
+    if (point === "after claim") {
+      const read = manager.firstRaw.bind(manager);
+      t.mock.method(manager, "firstRaw", async (sql: string, values?: unknown[]) => {
+        const row = await read(sql, values);
+        if (sql.includes("INSERT INTO sync_renew_journal")) await rebind();
+        return row;
+      });
+    }
+    data.client.renewSubdomain = async () => {
+      sent++; await rebind();
+      return point === "positive reply" ? { success: true, new_expires_at: data.nextExpiry } : { success: false, message: "declined" };
+    };
+    const summary = await runDailySyncAndRenewal(manager);
+    assert.equal(summary.failed, 1);
+    assert.equal(sent, point === "after claim" ? 0 : 1);
+    assert.equal((await manager.getDomainById(1))?.expires_at, "2038-01-02");
+    assert.equal((await manager.firstRaw<{status: string}>("SELECT status FROM sync_renew_journal"))?.status, "attempting");
+    assert.equal((await data.outbox.list()).length, 0);
+  });
+}
 test("durable sync notify phase atomically enqueues before advancing its checkpoint", async t => {
   const data = await renewingData(t);
   const queue = data.manager.syncQueue(), action = await queue.enqueue({ label: "notify", accountIds: [1], renew: true });

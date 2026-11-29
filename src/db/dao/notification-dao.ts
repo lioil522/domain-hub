@@ -93,7 +93,7 @@ export class NotificationOutbox {
   }
   async enqueue(events: NotificationEvent[], targets: NotificationTarget[], additional: D1PreparedStatement[] = [], fence?: NotificationFence) {
     const statements = [...additional, ...await this.prepare(events, targets, fence)];
-    await this.commit(statements);
+    return this.commit(statements);
   }
   async commit(statements: D1PreparedStatement[]) {
     if (!statements.length) return [];

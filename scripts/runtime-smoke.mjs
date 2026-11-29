@@ -113,6 +113,7 @@ const harnessOutput = await build({ stdin: { contents: `import worker from "./di
   import {DomainCatalogService} from "./src/services/domain-catalog-service";
   import {seedSnapshotFixture} from "./tests/helpers/snapshot-write-fixture";
   import {exercisePageCheckpoint} from "./tests/helpers/queued-cf-page-smoke";
+  import {exerciseObservedSync} from "./tests/helpers/observed-sync-smoke";
   function validateRecent(input,recent) {
     const first=new Map();
     const sources=[
@@ -149,6 +150,9 @@ const harnessOutput = await build({ stdin: { contents: `import worker from "./di
   export default { async fetch(request, env, ctx) {
     if (new URL(request.url).pathname === "/__test_page_checkpoint") {
       return Response.json(await exercisePageCheckpoint(env.SNAPSHOT_DB));
+    }
+    if (new URL(request.url).pathname === "/__test_observed_sync") {
+      return Response.json(await exerciseObservedSync(env.SNAPSHOT_DB));
     }
     if (new URL(request.url).pathname === "/__test_snapshot_write") {
       const manager=new DatabaseManager(env.SNAPSHOT_DB);
@@ -325,6 +329,10 @@ try {
   assert.equal(queuePage.status, 200, await queuePage.clone().text());
   assert.deepEqual(await queuePage.json(), { phase: "done", total: 1, page: 3 });
   console.log("[runtime-smoke] workerd/D1 CF page, outer job cursor, rollback and retry passed");
+  const observed = await fetcher("/__test_observed_sync");
+  assert.equal(observed.status, 200, await observed.clone().text());
+  assert.deepEqual(await observed.json(), { complete: true });
+  console.log("[runtime-smoke] workerd/D1 bound inventory, overflow promotion and stale empty-list rejection passed");
 }
 finally { await mf.dispose(); }
 

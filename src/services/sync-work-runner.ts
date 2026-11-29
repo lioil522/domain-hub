@@ -9,6 +9,7 @@ import { SyncWorkQueue, type SyncWork, type SyncCursor, type SyncFence } from ".
 import { ConflictError, NotFoundError, UpstreamRateLimitError, ValidationError } from "../errors";
 import type { WebhookType } from "../cron/notification";
 import { notificationTargets } from "./notification-service";
+import { quotaObservationUpdate } from "../db/dao/cache-dao";
 
 function normalizeDomains(rows: UpstreamSubdomain[]): UpstreamSubdomain[] {
   return rows.map(row => {
@@ -50,15 +51,14 @@ async function executeSlice(db: DatabaseManager, queue: SyncWorkQueue, work: Syn
           let entry: Record<string, unknown>;
           try {
             const quota = await client.getQuota();
-            entry = quota.success ? { account_id: work.account_id, alias: work.alias, ...quota.quota }
+            entry = quota.success ? { ...quota.quota, account_id: work.account_id, alias: work.alias }
               : { account_id: work.account_id, alias: work.alias, error: quota.message || "配额读取失败" };
           } catch { entry = { account_id: work.account_id, alias: work.alias, error: "配额请求失败，请手动刷新" }; }
           active();
-          await queue.checkpoint(work, JSON.parse(work.cursor) as SyncCursor, fence => [
-            queue.statement(`UPDATE cache SET value=(SELECT json_group_array(json(value)) FROM
-              (SELECT value FROM json_each(cache.value) WHERE json_extract(value,'$.account_id')<>? UNION ALL SELECT ?))
-              WHERE key='api_cache:quota' AND ${fence.sql}`, [work.account_id, JSON.stringify(entry), ...fence.bindings]),
-          ]);
+          await queue.checkpoint(work, JSON.parse(work.cursor) as SyncCursor, fence => {
+            const { sql, bindings } = quotaObservationUpdate(work.account_id, entry, fence);
+            return [queue.statement(sql, bindings)];
+          });
         }
       }
     }

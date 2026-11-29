@@ -361,10 +361,13 @@ function invalidateAccountSync(db: D1Database, id: number, fence: { sql: string;
       AND NOT EXISTS(SELECT 1 FROM json_each(cache.value) WHERE type<>'object') AND ${fence.sql}`)
       .bind(id, ...fence.bindings),
     db.prepare(`DELETE FROM cache WHERE key IN (SELECT 'api_cache:dns:' || id FROM domains_cache WHERE account_id=?
+      UNION ALL SELECT p.prefix || COALESCE(NULLIF(d.remote_id,''),d.full_domain) FROM domains_cache d
+      JOIN accounts a ON a.id=d.account_id CROSS JOIN (SELECT 'dp_ns_sync:' prefix UNION ALL SELECT 'dp_ns:') p
+      WHERE a.id=? AND a.provider='digitalplat'
       UNION ALL SELECT 'api_cache:dns:' || r.domain_id FROM sync_work w JOIN sync_rows r ON r.job_id=w.id
       WHERE w.account_id=? AND w.${active} AND r.enriched=1 AND NOT EXISTS
         (SELECT 1 FROM domains_cache d WHERE d.id=r.domain_id AND d.account_id<>?)) AND ${fence.sql}`)
-      .bind(id, id, id, ...fence.bindings),
+      .bind(id, id, id, id, ...fence.bindings),
     db.prepare(`UPDATE sync_work SET status='cancelled',lease_token=NULL,lease_until=0,updated_at=?,error='账号绑定已改变'
       WHERE account_id=? AND ${active} AND ${fence.sql}`).bind(Date.now(), id, ...fence.bindings),
     new SyncWorkQueue(db).actionRefresh({ sql: `actions.id IN(SELECT action_id FROM sync_work WHERE account_id=?) AND ${fence.sql}`,

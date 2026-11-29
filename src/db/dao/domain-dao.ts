@@ -222,6 +222,11 @@ export async function upsertDomain(db: D1Database, accountId: number, sub: Upstr
  * 同步单个账号名下的域名到缓存表
  */
 export async function syncAccountDomains(db: D1Database, accountId: number, subdomains: UpstreamSubdomain[]): Promise<void> {
+  const statements = await planAccountDomains(db, accountId, subdomains);
+  if (statements.length) await db.batch(statements);
+}
+
+export async function planAccountDomains(db: D1Database, accountId: number, subdomains: UpstreamSubdomain[], guard?: WriteGuard) {
   const statements: D1PreparedStatement[] = [];
 
   const cachedDomains = await db.prepare(
@@ -231,19 +236,18 @@ export async function syncAccountDomains(db: D1Database, accountId: number, subd
   const activeIds = new Set(subdomains.map(s => s.id));
 
   for (const sub of subdomains) {
-    statements.push(buildDomainUpsert(db, accountId, sub));
+    statements.push(buildDomainUpsert(db, accountId, sub, guard));
   }
 
   const deleteIds = [...cachedIds].filter(id => !activeIds.has(id));
   for (const deleteId of deleteIds) {
     statements.push(
-      db.prepare("DELETE FROM domains_cache WHERE id = ? AND account_id = ?").bind(deleteId, accountId)
+      db.prepare(`DELETE FROM domains_cache WHERE id=? AND account_id=?${guard ? ` AND ${guard.sql}` : ""}`)
+        .bind(deleteId, accountId, ...(guard?.bindings ?? []))
     );
   }
 
-  if (statements.length > 0) {
-    await db.batch(statements);
-  }
+  return statements;
 }
 
 /**

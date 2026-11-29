@@ -38,6 +38,7 @@ import { NotificationOutbox } from "./dao/notification-dao";
 import { bindingFence, credentialFingerprint, type AccountBinding, type AccountClientRow } from "./account-binding";
 import { ConflictError } from "../errors";
 import { versionedCatalogDatabase } from "./catalog-version";
+import { AccountObservation } from "./dao/account-observation";
 
 export class DatabaseManager {
   private db: D1Database;
@@ -151,31 +152,19 @@ export class DatabaseManager {
    *
    * NOTE: 此方法跨 cache-dao 和 account-dao，因此保留在 DatabaseManager 层编排。
    */
-  async refreshAccountQuotaCache(accountId: number, alias: string, provider: AccountProvider = "dnshe"): Promise<void> {
+  async refreshAccountQuotaCache(account: Awaited<ReturnType<DatabaseManager["openAccountObservation"]>>): Promise<void> {
     const cached = await cacheDao.readQuotaCache(this.db);
     if (cached === null) return;
-
-    if (NON_QUOTA_PROVIDERS.includes(provider)) {
-      await cacheDao.writeQuotaCache(this.db, cached.filter((q) => Number(q.account_id) !== accountId));
-      return;
+    const { observation, alias, provider, client } = account, id = observation.id;
+    let entry: QuotaEntry | null = null;
+    if (!NON_QUOTA_PROVIDERS.includes(provider) && client instanceof DNSHEClient) {
+      try {
+        const res = await client.getQuota();
+        entry = res.success ? { ...res.quota, account_id: id, alias } : { account_id: id, alias, error: res.message || "获取额度失败" };
+      } catch (e) { entry = { account_id: id, alias, error: e instanceof Error ? e.message : "获取额度失败" }; }
     }
-
-    let entry: QuotaEntry;
-    try {
-      const { client } = await accountDao.getClientForAccount(this.db, this.aesKey, accountId);
-      if (!(client instanceof DNSHEClient)) {
-        await cacheDao.writeQuotaCache(this.db, cached.filter((q) => Number(q.account_id) !== accountId));
-        return;
-      }
-      const qRes = await client.getQuota();
-      entry = qRes && qRes.success
-        ? { account_id: accountId, alias, ...qRes.quota }
-        : { account_id: accountId, alias, error: qRes?.message || "获取额度失败" };
-    } catch (e: unknown) {
-      entry = { account_id: accountId, alias, error: e instanceof Error ? e.message : "获取额度失败" };
-    }
-
-    await cacheDao.writeQuotaCache(this.db, [...cached.filter((q) => Number(q.account_id) !== accountId), entry]);
+    const { sql, bindings } = cacheDao.quotaObservationUpdate(id, entry, observation.fence);
+    await this.db.prepare(sql).bind(...bindings).run();
   }
 
   // ===== Auth DAO 委托 =====
@@ -283,6 +272,10 @@ export class DatabaseManager {
     return domainDao.upsertAccountDomains(this.db, accountId, subdomains);
   }
   async readSyncAccount(id: number) { return accountDao.readClientRow(this.db, id); }
+  async openAccountObservation(id: number) {
+    const row = await this.readSyncAccount(id);
+    return { ...await this.getClientForAccount(id, row), observation: new AccountObservation(this.db, row) };
+  }
   private async checkCloudflareFingerprint(accountId: number, expected: string) {
     const row = await this.db.prepare("SELECT provider,api_key,api_secret FROM accounts WHERE id=?").bind(accountId)
       .first<AccountBinding>();

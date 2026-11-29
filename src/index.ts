@@ -170,7 +170,6 @@ registerNsRoutes(app, {
 });
 registerExpiryRoutes(app, {});
 registerRegistrationRoutes(app, {
-  fetchAllQuotas,
   logService: (db) => ({
     write: (level: string, source: string, message: string, meta?: unknown) =>
       logService(db).write(level as any, source as any, message, meta),

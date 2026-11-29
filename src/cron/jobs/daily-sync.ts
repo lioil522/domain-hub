@@ -3,10 +3,12 @@
  */
 
 import { DatabaseManager, UpstreamSubdomain } from "../../db";
-import { DNSHEClient } from "../../dnshe";
+import { DNSHEClient, type DnsRecordInfo } from "../../dnshe";
 import { CloudflareClient } from "../../cloudflare";
 import { syncCloudflareSlice } from "../../services/cloudflare-sync-service";
-import { DigitalPlatClient, mapDomainToUpstream } from "../../digitalplat";
+import { DigitalPlatClient } from "../../digitalplat";
+import { syncDigitalPlatDomains } from "../../services/account-sync-service";
+import { AccountObservation, BindingChanged } from "../../db/dao/account-observation";
 import { computeDnsState } from "../../dns-provider";
 
 import {
@@ -52,20 +54,24 @@ export async function runDailySyncAndRenewal(
   const autoRenewEnabled = appCfg["auto_renew"] !== "0"; // 默认开启
   const targets = notificationTargets(appCfg, { webhookUrl, webhookType });
   const outbox = dbManager.notificationOutbox();
-  async function confirmRenewal(accountId: number, domainId: number, fullDomain: string, alias: string,
-    originalExpiry: string, nextExpiry: string, requestToken?: string) {
+  async function confirmRenewal(observation: AccountObservation, domainId: number, fullDomain: string, alias: string,
+    originalExpiry: string, nextExpiry: string, requestToken: string | null) {
+    const accountId = observation.id, fence = observation.fence;
     const msg = `域名 [${fullDomain}] (账户: ${alias}) 自动续期成功！新有效期至: ${nextExpiry}`;
     const key = await sha256Hex(JSON.stringify([accountId, domainId, fullDomain, originalExpiry]));
-    const identity = [accountId, domainId, fullDomain, originalExpiry, ...(requestToken ? [requestToken] : [])];
-    const match = `account_id=? AND domain_id=? AND full_domain=? AND original_expiry=?${requestToken ? " AND request_token=?" : ""}`;
+    const identity = [accountId, domainId, fullDomain, originalExpiry, requestToken, nextExpiry, ...fence.bindings, accountId, domainId, fullDomain];
+    const match = `account_id=? AND domain_id=? AND full_domain=? AND original_expiry=? AND request_token IS ?
+      AND (status='attempting' OR (status='confirmed' AND new_expiry=?)) AND ${fence.sql}
+      AND EXISTS(SELECT 1 FROM domains_cache WHERE account_id=? AND id=? AND full_domain=?)`;
     const timestamp = getBeijingNow();
-    await outbox.enqueue([{ key: `daily-renew:${key}`, message: `【DNSHE 域名自动续期报告】\n✅ ${msg}` }], targets, [
+    const results = await outbox.enqueue([{ key: `daily-renew:${key}`, message: `【DNSHE 域名自动续期报告】\n✅ ${msg}` }], targets, [
       outbox.statement(`UPDATE domains_cache SET expires_at=?,last_renewed_at=?,updated_at=? WHERE id=? AND account_id=?
         AND EXISTS(SELECT 1 FROM sync_renew_journal WHERE ${match})`, [nextExpiry, timestamp, timestamp, domainId, accountId, ...identity]),
       outbox.statement(`UPDATE sync_renew_journal SET status='confirmed',new_expiry=?,updated_at=? WHERE ${match}`,
         [nextExpiry, Date.now(), ...identity]),
     ], { sql: `EXISTS(SELECT 1 FROM sync_renew_journal WHERE ${match} AND status='confirmed' AND new_expiry=?)`,
       bindings: [...identity, nextExpiry] });
+    if (results[1].meta.changes !== 1) throw new BindingChanged();
     return msg;
   }
 
@@ -113,7 +119,7 @@ export async function runDailySyncAndRenewal(
   for (const acc of accountsThisRun) {
     lastProcessedId = acc.id;
     try {
-      const { client, alias, provider } = await dbManager.getClientForAccount(acc.id);
+      const { client, alias, provider, observation } = await dbManager.openAccountObservation(acc.id);
 
       // 1. Cloudflare 账号
       if (provider === "cloudflare") {
@@ -139,17 +145,9 @@ export async function runDailySyncAndRenewal(
           syncResults.push({ accountId: acc.id, alias, status: "skipped" });
           continue;
         }
-        const dpDomains = await client.listDomains();
-        for (const d of dpDomains) {
-          const ns = (d.nameservers || []).map((n) => String(n)).filter(Boolean);
-          if (ns.length > 0) {
-            const name = String(d.domain || d.name || "").trim();
-            if (name) await dbManager.setCache(`dp_ns_sync:${name}`, JSON.stringify(ns));
-          }
-        }
-        await dbManager.syncAccountDomains(acc.id, dpDomains.map(mapDomainToUpstream));
-        totalSynced += dpDomains.length;
-        syncResults.push({ accountId: acc.id, alias, status: "completed", domainCount: dpDomains.length });
+        const count = await syncDigitalPlatDomains(observation, client);
+        totalSynced += count;
+        syncResults.push({ accountId: acc.id, alias, status: "completed", domainCount: count });
         continue;
       }
 
@@ -171,7 +169,7 @@ export async function runDailySyncAndRenewal(
           continue;
         }
         const list = await listUpstreamDomains(client);
-        await dbManager.syncAccountDomains(acc.id, list);
+        await observation.commit(list);
         totalSynced += list.length;
         syncResults.push({ accountId: acc.id, alias, status: "completed", domainCount: list.length });
         continue;
@@ -208,17 +206,18 @@ export async function runDailySyncAndRenewal(
       const subdomainsWithDnsInfo: UpstreamSubdomain[] = await batchedPromiseAll(
         needDnsFetch,
         async (sub): Promise<UpstreamSubdomain> => {
+          let records: DnsRecordInfo[];
           try {
             const recordsRes = await client.listDnsRecords(sub.id);
             if (recordsRes.success !== true || !Array.isArray(recordsRes.records)) throw new Error(recordsRes.message || "解析记录响应无效");
-            const records = recordsRes.records;
-            await dbManager.setCache(`api_cache:dns:${sub.id}`, JSON.stringify(records));
-            return { ...sub, ...computeDnsState(records) };
+            records = recordsRes.records;
           } catch (e) {
             if (isSubrequestLimitError(e)) throw e;
             failedRecords++;
             return { ...sub };
           }
+          await observation.warm(`api_cache:dns:${sub.id}`, JSON.stringify(records));
+          return { ...sub, ...computeDnsState(records) };
         },
         5
       );
@@ -246,7 +245,7 @@ export async function runDailySyncAndRenewal(
         });
       }
 
-      await dbManager.syncAccountDomains(acc.id, subdomainsWithDnsInfo);
+      await observation.commit(subdomainsWithDnsInfo);
       totalSynced += subdomains.length;
 
       if (cfFastPath.size > 0 || cacheFastPath.size > 0) {
@@ -274,8 +273,9 @@ export async function runDailySyncAndRenewal(
           const fullDomain = sub.full_domain as string;
 
           try {
-            const journal = await dbManager.firstRaw<{ original_expiry: string; status: string; new_expiry: string | null }>(
-              `SELECT original_expiry,status,new_expiry FROM sync_renew_journal WHERE account_id=? AND domain_id=? AND full_domain=?
+            const fence = observation.fence;
+            const journal = await dbManager.firstRaw<{ original_expiry: string; status: string; new_expiry: string | null; request_token: string | null }>(
+              `SELECT original_expiry,status,new_expiry,request_token FROM sync_renew_journal WHERE account_id=? AND domain_id=? AND full_domain=?
                 AND (status='attempting' OR (status='confirmed' AND julianday(original_expiry)=julianday(?))) LIMIT 1`,
               [acc.id, subId, fullDomain, expiresAt]);
             if (journal) {
@@ -283,29 +283,39 @@ export async function runDailySyncAndRenewal(
               const confirmed = journal.status === "confirmed" && journal.new_expiry
                 ? journal.new_expiry : probe?.success ? probe.subdomain?.expires_at : undefined;
               if (confirmed && Date.parse(confirmed) > Date.parse(journal.original_expiry)) {
-                await confirmRenewal(acc.id, subId, fullDomain, alias, journal.original_expiry, confirmed);
+                await confirmRenewal(observation, subId, fullDomain, alias, journal.original_expiry, confirmed, journal.request_token);
               } else await dbManager.writeLog("warning", "renew", `域名 [${fullDomain}] 有未确认续期，仅核对结果，不重复提交`);
               continue;
             }
             const requestToken = crypto.randomUUID();
             const claimed = await dbManager.firstRaw<{ request_token: string }>(`INSERT INTO sync_renew_journal
               (account_id,domain_id,full_domain,original_expiry,status,updated_at,request_token)
-              VALUES(?,?,?,?,'attempting',?,?) ON CONFLICT DO UPDATE SET status='attempting',
+               SELECT ?,?,?,?,'attempting',?,? WHERE ${fence.sql}
+                 AND EXISTS(SELECT 1 FROM domains_cache WHERE account_id=? AND id=? AND full_domain=?)
+               ON CONFLICT DO UPDATE SET status='attempting',
                 updated_at=excluded.updated_at,request_token=excluded.request_token
                 WHERE sync_renew_journal.status='failed' RETURNING request_token`,
-              [acc.id, subId, fullDomain, expiresAt, Date.now(), requestToken]);
-            if (claimed?.request_token !== requestToken) continue;
+               [acc.id, subId, fullDomain, expiresAt, Date.now(), requestToken, ...fence.bindings, acc.id, subId, fullDomain]);
+            if (claimed?.request_token !== requestToken) { await observation.assertCurrent(); continue; }
+            const owned = await dbManager.firstRaw(`SELECT 1 FROM sync_renew_journal WHERE account_id=? AND domain_id=? AND full_domain=?
+              AND original_expiry=? AND request_token=? AND status='attempting' AND ${fence.sql}
+              AND EXISTS(SELECT 1 FROM domains_cache WHERE account_id=? AND id=? AND full_domain=?)`,
+              [acc.id, subId, fullDomain, expiresAt, requestToken, ...fence.bindings, acc.id, subId, fullDomain]);
+            if (!owned) throw new BindingChanged();
             const renewResult = await client.renewSubdomain(subId);
             if (renewResult && renewResult.success && Date.parse(renewResult.new_expires_at || "") > Date.parse(expiresAt)) {
               const newExpiresAt = renewResult.new_expires_at || "";
-              const msg = await confirmRenewal(acc.id, subId, fullDomain, alias, expiresAt, newExpiresAt, requestToken);
+               const msg = await confirmRenewal(observation, subId, fullDomain, alias, expiresAt, newExpiresAt, requestToken);
               totalRenewSuccess++;
               await dbManager.writeLog("success", "renew", msg, renewResult);
             } else {
-              if (renewResult && !renewResult.success) await dbManager.executeRaw("UPDATE sync_renew_journal SET status='failed',updated_at=? WHERE request_token=?", [Date.now(), requestToken]);
+               if (renewResult && !renewResult.success) await dbManager.executeRaw(`UPDATE sync_renew_journal SET status='failed',updated_at=?
+                 WHERE request_token=? AND status='attempting' AND ${fence.sql}`, [Date.now(), requestToken, ...fence.bindings]);
               throw new Error(renewResult.message || "续期结果未知，后续只读核对，不重复提交");
             }
           } catch (err: unknown) {
+            if (err instanceof BindingChanged) throw err;
+            await observation.assertCurrent();
             const errMsg = err instanceof Error ? err.message : "";
             if (errMsg.includes("renewal_not_yet_available") || errMsg.includes("not yet available")) {
               await dbManager.writeLog(
@@ -320,7 +330,7 @@ export async function runDailySyncAndRenewal(
               await outbox.enqueue([{
                 key: `daily-renew-failure:${new Date().toISOString().slice(0, 10)}:${await sha256Hex(JSON.stringify([acc.id, subId, fullDomain, expiresAt]))}`,
                 message: `【DNSHE 域名自动续期报告】\n❌ 域名 [${fullDomain}]（账户: ${alias}）续期失败或结果未确认，请查看操作日志。`,
-              }], targets);
+               }], targets, [], observation.fence);
             }
           }
         }

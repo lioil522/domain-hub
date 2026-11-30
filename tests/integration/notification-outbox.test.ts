@@ -220,7 +220,7 @@ test("encryption finishing at lease expiry cannot enqueue or complete the scan; 
 });
 test("config read/decryption failure cannot mark the day complete or overwrite settings", async t => {
   const data = await expiryData(t);
-  const failing = new DatabaseManager(failDatabaseOperation(data.d1, sql => sql.includes("WHERE key LIKE 'cfg_%'"), "all"), TEST_AES_KEY);
+  const failing = new DatabaseManager(failDatabaseOperation(data.d1, sql => sql.includes("FROM settings WHERE key IN"), "all"), TEST_AES_KEY);
   await assert.rejects(() => runExpiryReminderSlice(failing), /Injected/);
   await assert.rejects(() => runExpiryReminderSlice(new DatabaseManager(data.d1, "wrong-key")));
   assert.equal(await data.manager.firstRaw("SELECT * FROM notification_scans"), null);
@@ -398,6 +398,111 @@ test("minute Worker maintenance resumes a persisted outbox independently of busi
     { waitUntil(job: Promise<unknown>) { pending.push(job); }, props: {} } as unknown as ExecutionContext);
   await Promise.all(pending);
   assert.equal((await data.outbox.list())[0].status, "sent");
+});
+
+async function warmMaintenance(t: TestContext) {
+  const data = await fixture(t), { manager } = data;
+  await runBackgroundMaintenance(manager, { scanExpiry: false }); // establish both cleanup markers
+  const addAccount = (id: number) => manager.executeRaw(
+    "INSERT INTO accounts(id,alias,api_key,api_secret,provider) VALUES(?,?,?,'plain:eA==','custom')", [id,`group-${id}`,`group-key-${id}`]);
+  return { ...data, addAccount, queue: manager.syncQueue() };
+}
+
+test("jobs committed after a negative minute hint are picked up on the next tick", async t => {
+  const { manager, queue, outbox, addAccount } = await warmMaintenance(t);
+  await addAccount(1);
+  let action = "";
+  const send = t.mock.method(globalThis, "fetch", async () => new Response("OK"));
+  const read = manager.maintenanceHints.bind(manager);
+  const pause = t.mock.method(manager, "maintenanceHints", async () => {
+    const hint = await read();
+    assert.deepEqual([hint?.sync,hint?.delivery],[0,0]);
+    action = await queue.enqueue({ label:"between ticks",accountIds:[1] });
+    await outbox.enqueue([event],[webhook]);
+    return hint;
+  });
+  await runBackgroundMaintenance(manager, { scanExpiry: false });
+  assert.equal((await queue.jobs(action))[0].status, "queued");
+  assert.equal(send.mock.callCount(),0);
+  pause.mock.restore();
+  await runBackgroundMaintenance(manager, { scanExpiry: false });
+  assert.equal((await queue.jobs(action))[0].status, "completed");
+  assert.equal((await outbox.list())[0].status,"sent");
+  assert.equal(send.mock.callCount(),1);
+});
+
+test("warm minute tick still recovers expired leases, times out paused jobs, and schedules delayed queued sync", async t => {
+  const { manager, queue, outbox, addAccount, sqlite } = await warmMaintenance(t);
+  for (const id of [1,2,3]) await addAccount(id);
+  const expired = await queue.enqueue({ label:"lease",accountIds:[1] });
+  const old = (await queue.claim())!;
+  const paused = await queue.enqueue({ label:"deadline",accountIds:[2] });
+  await queue.control(paused,"pause");
+  const later = await queue.enqueue({ label:"delayed",accountIds:[3] });
+  sqlite.prepare("UPDATE sync_work SET not_before=? WHERE action_id=?").run(Date.now()+120000,later);
+  sqlite.prepare("UPDATE sync_work SET lease_until=0 WHERE id=?").run(old.id);
+  sqlite.prepare("UPDATE sync_work SET deadline_at=0 WHERE action_id=?").run(paused);
+  await outbox.enqueue([event],[webhook]);
+  const sender = (await outbox.claim())!;
+  sqlite.prepare("UPDATE notification_outbox SET lease_until=0 WHERE id=?").run(sender.id);
+  const wake: number[] = [];
+  const send = t.mock.method(globalThis,"fetch",async () => new Response("OK"));
+  await runBackgroundMaintenance(manager, { scanExpiry:false,schedule:async seconds => { wake.push(seconds); } });
+  assert.equal((await queue.jobs(expired))[0].status,"completed");
+  assert.equal((await queue.jobs(paused))[0].status,"failed");
+  assert.equal((await queue.jobs(later))[0].status,"queued");
+  assert.ok(wake.length === 1 && wake[0] > 0 && wake[0] <= 120);
+  await queue.finish(old,"failed","late");
+  assert.equal((await queue.jobs(expired))[0].status,"completed");
+  assert.equal(await outbox.finish(sender,{ok:true}),false);
+  const notice=(await outbox.list())[0];
+  assert.deepEqual([notice.status,notice.uncertain,send.mock.callCount()],["queued",1,0]);
+});
+
+test("active parent actions still get repaired even with no active work", async t => {
+  const { manager, sqlite, addAccount, queue } = await warmMaintenance(t);
+  await addAccount(1);
+  const id=await queue.enqueue({ label:"interrupted finish",accountIds:[1] });
+  sqlite.prepare("UPDATE sync_work SET status='completed' WHERE action_id=?").run(id);
+  sqlite.exec(`INSERT INTO actions(id,type,status,updated_at) VALUES('orphan','sync','running','2000-01-01')`);
+  await runBackgroundMaintenance(manager,{scanExpiry:false});
+  assert.equal(sqlite.prepare("SELECT status FROM actions WHERE id=?").get(id)?.status,"completed");
+  assert.equal(sqlite.prepare("SELECT status FROM actions WHERE id='orphan'").get()?.status,"failed");
+});
+
+test("missing or expired cleanup markers run independent retention without active work", async t => {
+  const { manager, sqlite, queue, outbox, addAccount } = await warmMaintenance(t);
+  await addAccount(1);
+  const id = await queue.enqueue({ label:"old terminal",accountIds:[1] });
+  const work=(await queue.jobs(id))[0];
+  await queue.control(id,"cancel");
+  sqlite.prepare(`UPDATE sync_work SET updated_at=0,cursor='{"phase":"stage","rows":[]}' WHERE id=?`).run(work.id);
+  sqlite.prepare("INSERT INTO sync_rows(job_id,domain_id,payload) VALUES(?,1,'{}')").run(work.id);
+  sqlite.prepare("INSERT INTO sync_candidates(job_id,domain_id) VALUES(?,1)").run(work.id);
+  await outbox.enqueue([event],[webhook]);
+  sqlite.exec("UPDATE notification_outbox SET status='sent',updated_at=0");
+  sqlite.exec("DELETE FROM cache WHERE key='sync_queue_cleanup'");
+  await runBackgroundMaintenance(manager,{scanExpiry:false});
+  assert.deepEqual(JSON.parse((await queue.jobs(id))[0].cursor),{phase:"stage"});
+  assert.equal(sqlite.prepare("SELECT count(*) n FROM sync_rows").get()?.n,0);
+  assert.equal(sqlite.prepare("SELECT count(*) n FROM sync_candidates").get()?.n,0);
+  assert.equal((await outbox.list()).length,1);
+  sqlite.exec("UPDATE cache SET expires_at=0 WHERE key='notification_cleanup'");
+  await runBackgroundMaintenance(manager,{scanExpiry:false});
+  assert.equal((await outbox.list()).length,0);
+});
+
+test("an unavailable hint does not suppress either executor or couple them to a failed expiry scan", async t => {
+  const { manager, queue, outbox, addAccount } = await warmMaintenance(t);
+  await addAccount(1);
+  const id=await queue.enqueue({ label:"fallback",accountIds:[1] });
+  await outbox.enqueue([event],[webhook]);
+  t.mock.method(manager,"maintenanceHints",() => { throw new Error("fixture prepare outage"); });
+  t.mock.method(manager,"getExpiryReminderSettings",async () => { throw new Error("fixture settings outage"); });
+  t.mock.method(globalThis,"fetch",async () => new Response("OK"));
+  await assert.rejects(() => runBackgroundMaintenance(manager), /失败：expiry/);
+  assert.equal((await queue.jobs(id))[0].status,"completed");
+  assert.equal((await outbox.list())[0].status,"sent");
 });
 test("shared maintenance keeps an expiry slice and one delivery within the bounded SQL budget", async t => {
   const data = await expiryData(t, EXPIRY_SCAN_BATCH + 2);

@@ -40,10 +40,17 @@ export async function deleteSetting(db: D1Database, key: string): Promise<void> 
  * 由上层接口决定是否打码后再下发前端。
  */
 export async function getAllAppSettings(db: D1Database, aesKey?: string): Promise<Record<string, string>> {
+  return readAppSettings(db.prepare("SELECT key, value FROM settings WHERE key LIKE 'cfg_%'"), aesKey);
+}
+
+export function getExpiryReminderSettings(db: D1Database, aesKey?: string) {
+  return readAppSettings(db.prepare(`SELECT key, value FROM settings WHERE key IN
+    ('cfg_webhook_url','cfg_webhook_type','cfg_tg_token','cfg_tg_chat_id','cfg_renew_threshold_days')`), aesKey);
+}
+
+async function readAppSettings(statement: D1PreparedStatement, aesKey?: string): Promise<Record<string, string>> {
   const out: Record<string, string> = {};
-  const { results } = await db.prepare(
-    "SELECT key, value FROM settings WHERE key LIKE 'cfg_%'"
-  ).all<{ key: string; value: string }>();
+  const { results } = await statement.all<{ key: string; value: string }>();
   for (const row of results || []) {
     const shortKey = row.key.replace(/^cfg_/, "");
     let val = row.value;

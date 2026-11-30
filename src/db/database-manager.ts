@@ -40,6 +40,7 @@ import { ConflictError } from "../errors";
 import { versionedCatalogDatabase } from "./catalog-version";
 import { AccountObservation } from "./dao/account-observation";
 import { DomainObservation } from "./dao/domain-observation";
+import { maintenanceHints } from "./dao/maintenance-hints";
 
 export class DatabaseManager {
   private db: D1Database;
@@ -111,6 +112,8 @@ export class DatabaseManager {
   async getAllAppSettings(): Promise<Record<string, string>> {
     return settingsDao.getAllAppSettings(this.db, this.aesKey);
   }
+  getExpiryReminderSettings() { return settingsDao.getExpiryReminderSettings(this.db, this.aesKey); }
+  maintenanceHints() { return maintenanceHints(this.db, Math.floor(Date.now() / 1000)); }
   async setAppSetting(shortKey: string, value: string): Promise<void> {
     return settingsDao.setAppSetting(this.db, this.aesKey, shortKey, value);
   }

@@ -1,5 +1,6 @@
 import { decryptText, encryptText, sha256Hex } from "../crypto";
 import { ConflictError, ValidationError, NotFoundError } from "../../errors";
+import { NOTIFICATION_CLEANUP_KEY } from "./maintenance-hints";
 import { normalizeServerChanEndpoint, type WebhookType, type WebhookSendResult } from "../../cron/notification";
 
 export const NOTIFICATION_LEASE_MS = 90000;
@@ -121,7 +122,7 @@ export class NotificationOutbox {
       this.statement(`UPDATE notification_outbox SET status='dead',updated_at=?,last_error='delivery_deadline_exceeded'
         WHERE status='queued' AND (deadline_at<=? OR attempts>=?)`, [now, now, NOTIFICATION_MAX_ATTEMPTS]),
     ]);
-    const cleanup = await this.statement(`INSERT INTO cache(key,value,expires_at) VALUES('notification_cleanup','1',?)
+    const cleanup = await this.statement(`INSERT INTO cache(key,value,expires_at) VALUES('${NOTIFICATION_CLEANUP_KEY}','1',?)
       ON CONFLICT(key) DO UPDATE SET expires_at=excluded.expires_at WHERE cache.expires_at<=? RETURNING key`,
       [Math.floor(now / 1000) + 3600, Math.floor(now / 1000)]).first();
     if (cleanup) await this.statement(`DELETE FROM notification_outbox WHERE id IN

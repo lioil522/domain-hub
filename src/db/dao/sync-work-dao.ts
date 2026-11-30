@@ -3,6 +3,7 @@ import { canonicalJson } from "../../../shared/restore-wire";
 import { bindingFence, bindingSetFence, credentialFingerprint, type AccountClientRow } from "../account-binding";
 import type { UpstreamSubdomain } from "../types";
 import { stagedDomainWrites } from "./domain-dao";
+import { SYNC_CLEANUP_KEY } from "./maintenance-hints";
 
 export const SYNC_LEASE_MS = 90000;
 export const SYNC_MAX_FAILURES = 5;
@@ -94,15 +95,17 @@ export class SyncWorkQueue {
         AND COALESCE(julianday(updated_at),julianday(started_at),0)<julianday(?)-15.0/1440`)
         .bind(new Date(now).toISOString(), new Date(now).toISOString()),
     ]);
-    const cleanup = await this.db.prepare(`INSERT INTO cache(key,value,expires_at) VALUES('sync_queue_cleanup','1',?)
+    const cleanup = await this.db.prepare(`INSERT INTO cache(key,value,expires_at) VALUES('${SYNC_CLEANUP_KEY}','1',?)
       ON CONFLICT(key) DO UPDATE SET expires_at=excluded.expires_at WHERE cache.expires_at<=? RETURNING key`)
       .bind(Math.floor(now / 1000) + 3600, Math.floor(now / 1000)).first();
-    if (cleanup && await this.db.prepare("SELECT id FROM sync_work WHERE status IN ('completed','failed','cancelled') LIMIT 1").first()) {
+    const cutoff = now - 86400000;
+    if (cleanup && await this.db.prepare("SELECT 1 FROM sync_work WHERE status IN ('completed','failed','cancelled') AND updated_at<? LIMIT 1").bind(cutoff).first()) {
       await this.db.batch([
-        this.db.prepare(`DELETE FROM sync_rows WHERE job_id IN(SELECT id FROM sync_work WHERE status IN ('completed','failed','cancelled') AND updated_at<?)`).bind(now - 86400000),
-        this.db.prepare(`DELETE FROM sync_candidates WHERE job_id IN(SELECT id FROM sync_work WHERE status IN ('completed','failed','cancelled') AND updated_at<?)`).bind(now - 86400000),
+        this.db.prepare(`DELETE FROM sync_rows WHERE job_id IN(SELECT id FROM sync_work WHERE status IN ('completed','failed','cancelled') AND updated_at<?)`).bind(cutoff),
+        this.db.prepare(`DELETE FROM sync_candidates WHERE job_id IN(SELECT id FROM sync_work WHERE status IN ('completed','failed','cancelled') AND updated_at<?)`).bind(cutoff),
         this.db.prepare(`UPDATE sync_work SET cursor=json_remove(cursor,'$.rows')
-          WHERE status IN ('completed','failed','cancelled') AND updated_at<? AND json_valid(cursor)`).bind(now - 86400000),
+          WHERE status IN ('completed','failed','cancelled') AND updated_at<?
+          AND CASE WHEN json_valid(cursor) THEN json_type(cursor,'$.rows') END IS NOT NULL`).bind(cutoff),
       ]);
     }
     await this.refreshActions();

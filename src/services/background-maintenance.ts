@@ -5,9 +5,13 @@ import { runExpiryReminderSlice } from "../cron/jobs/expiry-check";
 
 /** Independent bounded units: one unavailable subsystem cannot starve another. */
 export async function runBackgroundMaintenance(db: DatabaseManager, options: SyncRunOptions & { scanExpiry?: boolean } = {}) {
+  // Read anew on every invocation. If the advisory read fails, each subsystem
+  // independently tries its normal path. New work after a negative read is
+  // still durable and eligible on the next tick (or a dispatcher wake-up).
+  const hints = Promise.resolve().then(() => db.maintenanceHints()).catch(() => null);
   const tasks = [
-    runOneSyncSlice(db, options),
-    runOneNotificationDelivery(db, { signal: options.signal }),
+    hints.then(h => h?.sync === 0 && !options.queue ? null : runOneSyncSlice(db, options)),
+    hints.then(h => h?.delivery === 0 ? null : runOneNotificationDelivery(db, { signal: options.signal })),
     options.scanExpiry === false ? Promise.resolve(0) : runExpiryReminderSlice(db, options),
   ];
   const results = await Promise.allSettled(tasks);

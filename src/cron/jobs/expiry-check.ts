@@ -20,7 +20,7 @@ export async function runExpiryReminderSlice(db: DatabaseManager, options: Notif
   outbox?: NotificationOutbox; now?: () => number; config?: Record<string, string>;
 } = {}): Promise<number> {
   if (options.signal?.aborted) return 0;
-  const config = options.config || await db.getAllAppSettings();
+  const config = options.config || await db.getExpiryReminderSettings();
   const targets = notificationTargets(config, options);
   if (!targets.length) return 0; // Enabling notifications later today must still scan.
   const clock = options.now || Date.now, now = clock(), day = new Date(now).toISOString().slice(0, 10);

@@ -152,21 +152,20 @@ async function executeSlice(db: DatabaseManager, queue: SyncWorkQueue, work: Syn
       const sub = JSON.parse(pending.payload) as UpstreamSubdomain;
       const remaining = (Date.parse(sub.expires_at || "") - Date.now()) / 86400000;
       let state = "skipped", nextExpiry = "";
-      const journal = await db.firstRaw<{ original_expiry: string; status: string; new_expiry: string | null }>(`SELECT original_expiry,status,new_expiry FROM sync_renew_journal
+      const journal = await db.firstRaw<{ original_expiry: string; status: string; request_token: string | null }>(`SELECT original_expiry,status,request_token FROM sync_renew_journal
         WHERE account_id=? AND domain_id=? AND full_domain=? AND
           (status='attempting' OR (status='confirmed' AND julianday(original_expiry)=julianday(?))) LIMIT 1`,
         [work.account_id, sub.id, sub.full_domain, sub.expires_at || ""]);
       if (pending.renew_state === "attempting" || journal || (enabled && remaining >= 0 && remaining <= threshold)) {
         state = "done";
-        if (journal?.status === "confirmed" && Date.parse(journal.new_expiry || "") > Date.parse(journal.original_expiry)) {
-          nextExpiry = journal.new_expiry!;
-        } else if (pending.renew_state === "none" && !journal) {
+        if (pending.renew_state === "none" && !journal) {
           await queue.checkpoint(work, cursor, fence => [
             queue.statement(`INSERT INTO sync_renew_journal(account_id,domain_id,full_domain,original_expiry,status,updated_at,request_token)
-              SELECT ?,?,?,?,'attempting',?,? WHERE ${fence.sql} ON CONFLICT DO UPDATE SET
+              SELECT ?,?,?,?,'attempting',?,? WHERE ${fence.sql} AND NOT EXISTS
+                (SELECT 1 FROM sync_renew_journal WHERE account_id=? AND domain_id=? AND full_domain=? AND status='attempting') ON CONFLICT DO UPDATE SET
                 status='attempting',updated_at=excluded.updated_at,request_token=excluded.request_token
                 WHERE sync_renew_journal.status='failed'`,
-              [work.account_id, sub.id, sub.full_domain, sub.expires_at || "", Date.now(), work.lease_token, ...fence.bindings]),
+              [work.account_id, sub.id, sub.full_domain, sub.expires_at || "", Date.now(), work.lease_token, ...fence.bindings, work.account_id, sub.id, sub.full_domain]),
             queue.statement(`UPDATE sync_rows SET renew_state='attempting' WHERE job_id=? AND domain_id=? AND ${fence.sql}`,
               [work.id, sub.id, ...fence.bindings]),
           ]);
@@ -176,28 +175,40 @@ async function executeSlice(db: DatabaseManager, queue: SyncWorkQueue, work: Syn
           const response = await client.renewSubdomain(sub.id);
           active();
           if (response.success && Date.parse(response.new_expires_at || "") > Date.parse(sub.expires_at || "")) nextExpiry = response.new_expires_at!;
-          else if (response.success) return "queued" as const; // retain the ambiguous write marker for read-only reconciliation
+          else if (response.success !== false) return "queued" as const; // retain an ambiguous marker for read-only reconciliation
           else if (/not.yet.available|renewal_not_yet_available/i.test(response.message || "")) state = "deferred";
           else state = "failed";
         } else {
           // Never blindly repeat a possibly successful renewal POST after a crash.
           const response = await client.getSubdomain(sub.id);
           active();
-          if (response.success && Date.parse(response.subdomain?.expires_at || "") > Date.parse(journal?.original_expiry || sub.expires_at || "")) nextExpiry = response.subdomain!.expires_at!;
+          if (journal && response.success && response.subdomain?.id === sub.id && response.subdomain.full_domain === sub.full_domain &&
+              Date.parse(response.subdomain.expires_at || "") > Date.parse(journal.original_expiry)) nextExpiry = response.subdomain.expires_at!;
           else throw new Error("续期结果尚未确认，只读核对中；不会重复发送续期请求");
         }
       }
+      const original = journal?.original_expiry ?? sub.expires_at ?? "", token = journal ? journal.request_token : work.lease_token;
+      const settled = nextExpiry ? "confirmed" : state === "failed" || state === "deferred" ? "failed" : "attempting";
+      // This predicate remains true across this batch's own journal and expiry
+      // updates, but never admits another request token or a moved domain.
+      const identity = [work.account_id,sub.id,sub.full_domain,original,token];
+      const required = state === "skipped" ? undefined : {
+        sql: `EXISTS(SELECT 1 FROM domains_cache WHERE account_id=? AND id=? AND full_domain=? AND expires_at IN (?,?))
+          AND EXISTS(SELECT 1 FROM sync_renew_journal WHERE account_id=? AND domain_id=? AND full_domain=?
+            AND original_expiry=? AND request_token IS ? AND (status='attempting' OR (status=? AND (?<>'confirmed' OR new_expiry=?))))`,
+        bindings: [work.account_id,sub.id,sub.full_domain,sub.expires_at ?? "",nextExpiry,...identity,settled,settled,nextExpiry],
+      };
       await queue.checkpoint(work, cursor, fence => {
         const statements = [queue.statement(`UPDATE sync_rows SET renew_state=? WHERE job_id=? AND domain_id=? AND ${fence.sql}`,
           [state, work.id, sub.id, ...fence.bindings])];
+        if (!required) return statements;
         statements.push(queue.statement(`UPDATE sync_renew_journal SET status=?,updated_at=?,new_expiry=COALESCE(?,new_expiry)
-          WHERE account_id=? AND domain_id=? AND full_domain=? AND status='attempting' AND ${fence.sql}`,
-          [nextExpiry ? "confirmed" : state === "failed" || state === "deferred" ? "failed" : "attempting",
-            Date.now(), nextExpiry || null, work.account_id, sub.id, sub.full_domain, ...fence.bindings]));
+          WHERE account_id=? AND domain_id=? AND full_domain=? AND original_expiry=? AND request_token IS ? AND status='attempting' AND ${fence.sql}`,
+          [settled, Date.now(), nextExpiry || null, ...identity, ...fence.bindings]));
         if (nextExpiry) statements.push(queue.statement(`UPDATE domains_cache SET expires_at=?,last_renewed_at=CURRENT_TIMESTAMP
-          WHERE id=? AND account_id=? AND ${fence.sql}`, [nextExpiry, sub.id, work.account_id, ...fence.bindings]));
+          WHERE id=? AND ${fence.sql}`, [nextExpiry, sub.id,...fence.bindings]));
         return statements;
-      });
+      }, required);
       return "queued" as const;
     }
   }

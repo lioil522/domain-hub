@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
 import type { Domain } from "../../../../types/domain";
 import type { DnsRecord } from "../../../../types/dns";
 import type { ApiFetch } from "../../../../api/client";
@@ -32,12 +32,16 @@ export function useCfDnsPanelActions({ state, meta, apiFetch, showToast, setActi
     setCfBatchEditName, setCfBatchEditTtl, setCfBatchEditProxied, setCfEditFields,
   } = state;
   const { dnsPanelMeta, dnsPanelIsDp } = meta;
+  const activeZone = useRef<Domain | null>(null), readGeneration = useRef(0);
 
   // 打开 CF 解析记录面板并加载记录
   const reloadCfRecords = async (zone: Domain, forceRefresh = false) => {
+    if (activeZone.current && (activeZone.current.id !== zone.id || activeZone.current.account_id !== zone.account_id)) return;
+    const generation = ++readGeneration.current;
     setLoadingCfRecords(true);
     try {
       const data = await apiJson<{ records?: DnsRecord[] }>(apiFetch, `/api/domains/${zone.id}/dns${forceRefresh ? "?refresh=1" : ""}`);
+      if (generation !== readGeneration.current) return;
       if (data.success) {
         setCfRecords(data.records || []);
         setCfRecordsError(null);
@@ -46,15 +50,17 @@ export function useCfDnsPanelActions({ state, meta, apiFetch, showToast, setActi
         showToast("error", data.message || "获取解析记录失败");
       }
     } catch (e) {
+      if (generation !== readGeneration.current) return;
       const msg = e instanceof Error ? e.message : "获取解析记录失败";
       setCfRecordsError(msg);
       showToast("error", msg);
     } finally {
-      setLoadingCfRecords(false);
+      if (generation === readGeneration.current) setLoadingCfRecords(false);
     }
   };
 
   const handleCfOpenDnsModal = (zone: Domain) => {
+    activeZone.current = zone;
     setCfSelectedZone(zone);
     setCfDnsModalOpen(true);
     setCfRecords([]);
@@ -131,7 +137,7 @@ export function useCfDnsPanelActions({ state, meta, apiFetch, showToast, setActi
         body: JSON.stringify(payload)
       });
       if (data.success) {
-        showToast("success", "创建解析记录成功");
+        showToast(data.local_updated === false ? "warning" : "success", data.message || "创建解析记录成功");
         setCfNewName("");
         setCfNewContent("");
         setCfNewProxied(false);
@@ -195,7 +201,7 @@ export function useCfDnsPanelActions({ state, meta, apiFetch, showToast, setActi
         body: JSON.stringify(payload)
       });
       if (data.success) {
-        showToast("success", "解析记录已更新");
+        showToast(data.local_updated === false ? "warning" : "success", data.message || "解析记录已更新");
         setCfEditingKey(null);
         void reloadCfRecords(cfSelectedZone, true);
       } else {
@@ -219,7 +225,7 @@ export function useCfDnsPanelActions({ state, meta, apiFetch, showToast, setActi
     try {
       const data = await apiJson(apiFetch, `/api/domains/${cfSelectedZone.id}/dns/${encodeURIComponent(key)}`, { method: "DELETE" });
       if (data.success) {
-        showToast("success", "解析记录已删除");
+        showToast(data.local_updated === false ? "warning" : "success", data.message || "解析记录已删除");
         void reloadCfRecords(cfSelectedZone, true);
       } else {
         showToast("error", data.message || "删除解析记录失败");

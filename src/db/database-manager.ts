@@ -39,6 +39,7 @@ import { bindingFence, credentialFingerprint, type AccountBinding, type AccountC
 import { ConflictError } from "../errors";
 import { versionedCatalogDatabase } from "./catalog-version";
 import { AccountObservation } from "./dao/account-observation";
+import { DomainObservation } from "./dao/domain-observation";
 
 export class DatabaseManager {
   private db: D1Database;
@@ -272,6 +273,9 @@ export class DatabaseManager {
     return domainDao.upsertAccountDomains(this.db, accountId, subdomains);
   }
   async readSyncAccount(id: number) { return accountDao.readClientRow(this.db, id); }
+  openDomainObservation(id: number) {
+    return DomainObservation.open(this.db, id, async row => (await this.getClientForAccount(row.id, row)).client);
+  }
   async openAccountObservation(id: number) {
     const row = await this.readSyncAccount(id);
     return { ...await this.getClientForAccount(id, row), observation: new AccountObservation(this.db, row) };

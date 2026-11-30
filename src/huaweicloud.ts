@@ -331,6 +331,7 @@ export function isHuaweiLineEqual(lineA: string | undefined | null, lineB: strin
  */
 export class HuaweiCloudClient {
   requestSignal?: AbortSignal;
+  beforeRequest?: () => Promise<void>;
   private accessKeyId: string;
   private secretAccessKey: string;
   /** 显式固定的终端节点；为空时按候选表自动探测 */
@@ -397,6 +398,7 @@ export class HuaweiCloudClient {
         `SDK-HMAC-SHA256 Access=${this.accessKeyId}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
 
       let response: Response;
+      if (this.beforeRequest) await this.beforeRequest();
       try {
         response = await providerFetch(requestUrl, {
           method,
@@ -410,6 +412,9 @@ export class HuaweiCloudClient {
           body: bodyText === "" ? undefined : bodyText,
         }, this.requestSignal);
       } catch (e: unknown) {
+        if (method !== "GET") {
+          throw new Error("华为云写请求结果未确认，请先刷新核对；未向其他节点重复发送。");
+        }
         // 连不上 / 域名解析不了 —— 节点级失败，换下一个候选
         lastError = new HuaweiEndpointUnreachableError(
           `华为云 DNS 终端节点 ${host} 不可达：${e instanceof Error ? e.message : "网络请求失败"}`
@@ -515,9 +520,11 @@ export class HuaweiCloudClient {
         `/v2/zones/${encodeURIComponent(id)}/recordsets`,
         { query: { limit: HUAWEI_PAGE_SIZE, offset: page * HUAWEI_PAGE_SIZE } }
       );
-      const list = Array.isArray(res.recordsets) ? res.recordsets : [];
+      if (!Array.isArray(res.recordsets)) throw new Error("华为云 RecordSet 列表无效，未更新记录");
+      const list = res.recordsets;
       recordsets.push(...list);
       if (list.length < HUAWEI_PAGE_SIZE) break;
+      if (page + 1 === HUAWEI_MAX_PAGES) throw new Error("华为云 RecordSet 分页未完成");
     }
     return recordsets;
   }

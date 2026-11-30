@@ -180,6 +180,7 @@ export function mapVercelDomainToUpstream(domain: VercelDomainInfo): UpstreamSub
  */
 export class VercelClient {
   requestSignal?: AbortSignal;
+  beforeRequest?: () => Promise<void>;
   private token: string;
   private teamId: string;
 
@@ -219,6 +220,7 @@ export class VercelClient {
     }
 
     let response: Response;
+    if (this.beforeRequest) await this.beforeRequest();
     try {
       response = await providerFetch(url.toString(), {
         method,
@@ -342,13 +344,15 @@ export class VercelClient {
         `/v5/domains/${encodeURIComponent(domainName)}/records`,
         { query: { limit: VERCEL_PAGE_SIZE, since } }
       );
-      const list = Array.isArray(res.records) ? res.records : [];
+      if (!Array.isArray(res.records)) throw new Error("Vercel DNS 记录列表无效，未更新记录");
+      const list = res.records;
       records.push(...list.map((rec) => mapVercelRecord(rec, domainName)));
-      if (list.length < VERCEL_PAGE_SIZE) break;
+      if (res.pagination?.next === null || (res.pagination?.next === undefined && list.length < VERCEL_PAGE_SIZE)) break;
 
       const next = Number(res.pagination?.next);
-      since = Number.isFinite(next) && next > 0 ? next : Number(list[list.length - 1]?.created) || undefined;
-      if (!since) break;
+      const cursor = Number.isFinite(next) && next > 0 ? next : Number(list[list.length - 1]?.created);
+      if (!cursor || since === cursor || page + 1 === VERCEL_MAX_PAGES) throw new Error("Vercel DNS 记录分页未完成");
+      since = cursor;
     }
 
     return { success: true, records };

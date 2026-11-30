@@ -231,6 +231,7 @@ export function mapAlidnsDomainToUpstream(domain: AlidnsDomainInfo): UpstreamSub
  */
 export class AlidnsClient {
   requestSignal?: AbortSignal;
+  beforeRequest?: () => Promise<void>;
   private accessKeyId: string;
   private accessKeySecret: string;
 
@@ -273,6 +274,7 @@ export class AlidnsClient {
     const query = `${canonical}&Signature=${percentEncode(signature)}`;
 
     let response: Response;
+    if (this.beforeRequest) await this.beforeRequest();
     try {
       response = await providerFetch(ALIDNS_ENDPOINT, {
         method: "POST",
@@ -374,6 +376,8 @@ export class AlidnsClient {
         PageSize: ALIDNS_PAGE_SIZE,
       });
       const blocks = pickXmlBlocks(xml, "Record");
+      if (!blocks.length && pickXml(xml,"TotalCount") !== "0" && !/<DomainRecords(?:\s*\/>|>[\s\S]*?<\/DomainRecords>)/.test(xml))
+        throw new Error("阿里云解析记录列表无效，未更新记录");
       for (const block of blocks) {
         records.push(
           mapAlidnsRecord(
@@ -392,6 +396,7 @@ export class AlidnsClient {
         );
       }
       if (blocks.length < ALIDNS_PAGE_SIZE) break;
+      if (page === ALIDNS_MAX_PAGES) throw new Error("阿里云解析记录分页未完成");
     }
     return { success: true, records };
   }

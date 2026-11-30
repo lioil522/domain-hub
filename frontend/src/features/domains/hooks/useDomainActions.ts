@@ -42,15 +42,16 @@ export function useDomainActions({
   const handleRenewDomain = async (domain: Domain) => {
     setActionLoading(`renew-${domain.id}`);
     try {
-      const data = await domainsApi.renew(apiFetch, domain.id);
+      const data = await domainsApi.renew(apiFetch, domain.id, domain.expires_at);
       if (data.success) {
-        showToast("success", `域名 [${domain.full_domain}] 手动续期成功！新有效期至 ${data.new_expires_at}`);
+        if (data.local_updated === false) showToast("warning", data.message || "上游已确认续期，请刷新核对");
+        else showToast("success", `域名 [${domain.full_domain}] 手动续期成功！新有效期至 ${data.new_expires_at}`);
         refreshDomains();
       } else {
         showToast("error", data.message || "续期请求被拦截或失败，请检查是否处于续期窗口");
       }
     } catch (e) {
-      showToast("error", "续期网络请求发生异常");
+      showToast("error", e instanceof Error ? e.message : "续期结果待核对，请先刷新");
     } finally {
       setActionLoading(null);
     }
@@ -72,7 +73,7 @@ export function useDomainActions({
       const data = await domainsApi.remove(apiFetch, dom.id, { confirm_domain: confirmInput.trim() });
       if (data.success) {
         const isDp = dom.account_provider === "digitalplat";
-        showToast("success", isDp
+        showToast(data.local_updated === false ? "warning" : "success", isDp || data.local_updated === false
           ? (data.message || `域名 [${toUnicode(dom.full_domain)}] 已提交删除`)
           : `域名 [${toUnicode(dom.full_domain)}] 已删除`);
         setDeleteModalDomain(null);

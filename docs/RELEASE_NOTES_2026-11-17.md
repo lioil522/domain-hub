@@ -60,3 +60,5 @@ Docker 修复后再次通过全量验证（192 个用例），并用打包后的
 - [追加日志与脏键表：写入成本和过期确认对照（隔离实验）](./CATALOG_DIRTY_KEYS.md)
 - [持久同步快照：保留观察时间，减少未变库存的索引写入](./SYNC_SNAPSHOT_WRITES.md)
 - [同步租约边界：页写入、Cloudflare 分页和通知检查点的原子提交](./SYNC_CHECKPOINT_ATOMICITY.md)
+- [交互式 DNS／NS、手动续期／删除与配额刷新：账号改绑期间的写入和回执](./SYNC_CHECKPOINT_ATOMICITY.md#交互式操作与全账号配额)
+- [隔离 Chromium 分段恢复验收与 SQLite 备份重启演练](./STAGED_RESTORE_PROGRESS_2026-11-17.md#下一步)

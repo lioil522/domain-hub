@@ -1,115 +1,73 @@
-import type { DatabaseManager, DBDomain } from "../db";
-import { CacheService } from "../cache/cache";
-import { CACHE_KEYS, CACHE_POLICY } from "../cache";
+import { CACHE_KEYS } from "../cache";
+import { DomainObservation, afterAcknowledgement } from "../db/dao/domain-observation";
 import { createDnsProviderAdapter } from "../providers/adapters";
+import { computeDnsState } from "../dns-provider";
 import type { DnsRecordInput } from "../types/dns";
-import { syncDomainStatusAfterDnsChange } from "./dns-operations";
+import { resolveDnsRemoteId } from "./dns-operations";
 
+/** One service per request, shared by every batch item and the post-write read. */
 export class DnsService {
-  constructor(private readonly db: DatabaseManager) {}
-
-  async list(domain: DBDomain, forceRefresh = false) {
-    const cache = new CacheService(this.db);
-    const key = CACHE_KEYS.dnsRecord(domain.id);
-    if (!forceRefresh) {
-      const cached = await cache.get(key);
-      if (cached) return { success: true, records: JSON.parse(cached) as unknown[], cached: true };
-    }
-    const { client, provider } = await this.db.getClientForAccount(domain.account_id);
-    const result = await createDnsProviderAdapter(provider, client).listRecords({ domain, client });
-    if (!result.success) throw new Error(result.message || "获取 DNS 记录失败");
-    await cache.set(key, JSON.stringify(result.records), CACHE_POLICY.durable);
-    return { success: true, records: result.records, cached: false };
+  constructor(private readonly op: DomainObservation) {}
+  private get adapter() { return createDnsProviderAdapter(this.op.provider); }
+  private get key() { return CACHE_KEYS.dnsRecord(this.op.domain.id); }
+  private async context() { return { domain: this.op.domain, client: await this.op.client() }; }
+  private async records() {
+    const { client, domain } = await this.context();
+    if (this.op.provider === "custom") throw new Error("自定义分组不支持 DNS 查询");
+    const res = await client.listDnsRecords(resolveDnsRemoteId(client, domain));
+    if (res?.success !== true || !Array.isArray(res.records) || res.records.some(r => !r || typeof r.type !== "string"))
+      throw new Error(res?.message || "解析记录结果未知");
+    return res.records;
   }
-
-  async create(domain: DBDomain, input: DnsRecordInput) {
-    const { client, provider } = await this.db.getClientForAccount(domain.account_id);
-    const result = await createDnsProviderAdapter(provider, client).createRecord({ domain, client }, input);
-    if (!result.success) throw new Error(result.message || "创建 DNS 记录失败");
-    await this.invalidate(domain.id);
-    return result;
-  }
-
-  async batchCreate(
-    domain: DBDomain,
-    inputs: DnsRecordInput[],
-    options?: {
-      fallbackItemHandler?: (input: DnsRecordInput) => Promise<void>;
-      sleep?: (ms: number) => Promise<void>;
-    }
-  ) {
-    const { client, provider } = await this.db.getClientForAccount(domain.account_id);
-    const adapter = createDnsProviderAdapter(provider, client);
-
-    let batchResult: {
-      results: Array<{ label: string; success: boolean; message: string }>;
-      successCount: number;
-      failCount: number;
-    };
-
-    if (typeof adapter.batchCreateRecords === "function") {
-      batchResult = await adapter.batchCreateRecords({ domain, client }, inputs);
-    } else {
-      const results: Array<{ label: string; success: boolean; message: string }> = [];
-      let successCount = 0;
-      let failCount = 0;
-      for (const input of inputs) {
-        const label = `${input.type || "?"} ${input.name} → ${input.content || "(空)"}`;
-        if (!input.type || !input.content) {
-          failCount++;
-          results.push({ label, success: false, message: "记录类型与记录值均不能为空" });
-          continue;
-        }
-        try {
-          if (options?.fallbackItemHandler) {
-            await options.fallbackItemHandler(input);
-          } else {
-            const res = await adapter.createRecord({ domain, client }, input);
-            if (!res.success) throw new Error(res.message || "创建失败");
-          }
-          successCount++;
-          results.push({ label, success: true, message: "创建成功" });
-        } catch (e: unknown) {
-          failCount++;
-          results.push({ label, success: false, message: e instanceof Error ? e.message : "未知错误" });
-        }
-        if (options?.sleep) {
-          await options.sleep(300);
-        }
+  async list(force: boolean) {
+    if (!force) {
+      const raw = await this.op.cache(this.key);
+      if (raw) {
+        try { const records: unknown = JSON.parse(raw); if (Array.isArray(records)) return records; } catch { /* fetch on invalid cache */ }
       }
-      batchResult = { results, successCount, failCount };
     }
-
-    if (batchResult.successCount > 0) {
-      await this.invalidate(domain.id);
-    }
-    return batchResult;
+    const records = await this.records();
+    await this.op.apply({ caches: [{ key: this.key, value: JSON.stringify(records) }] });
+    return records;
   }
-
-  async update(domain: DBDomain, recordId: string, input: DnsRecordInput) {
-    const { client, provider } = await this.db.getClientForAccount(domain.account_id);
-    const result = await createDnsProviderAdapter(provider, client).updateRecord({ domain, client }, recordId, input);
+  async create(input: DnsRecordInput) {
+    const result = await this.adapter.createRecord(await this.context(), input);
+    if (!result.success) throw new Error(result.message || "创建 DNS 记录失败");
+    return result;
+  }
+  async update(recordId: string, input: DnsRecordInput) {
+    const result = await this.adapter.updateRecord(await this.context(), recordId, input);
     if (!result.success) throw new Error(result.message || "更新 DNS 记录失败");
-    await this.invalidate(domain.id);
     return result;
   }
-
-  async remove(domain: DBDomain, recordId: string) {
-    const { client, provider } = await this.db.getClientForAccount(domain.account_id);
-    const result = await createDnsProviderAdapter(provider, client).deleteRecord({ domain, client }, recordId);
+  async remove(recordId: string) {
+    const result = await this.adapter.deleteRecord(await this.context(), recordId);
     if (!result.success) throw new Error(result.message || "删除 DNS 记录失败");
-    await this.invalidate(domain.id);
-    return result;
   }
-
-  async invalidate(domainId: number) {
-    return new CacheService(this.db).delete(CACHE_KEYS.dnsRecord(domainId));
+  async batchCreate(inputs: DnsRecordInput[], sleep: (ms: number) => Promise<void>) {
+    const adapter = this.adapter;
+    if (adapter.batchCreateRecords) return adapter.batchCreateRecords(await this.context(), inputs);
+    const results = [];
+    for (const input of inputs) {
+      const label = `${input.type || "?"} ${input.name} → ${input.content || "(空)"}`;
+      try {
+        if (!input.type || !input.content) throw new Error("记录类型与记录值均不能为空");
+        await this.create(input); results.push({ label, success: true, message: "创建成功" });
+      } catch (e) { results.push({ label, success: false, message: e instanceof Error ? e.message : "创建失败" }); }
+      await sleep(300);
+    }
+    const successCount = results.filter(r => r.success).length;
+    return { results, successCount, failCount: results.length - successCount };
   }
-
-  async refreshStatus(domain: DBDomain) {
-    const { client } = await this.db.getClientForAccount(domain.account_id);
-    await syncDomainStatusAfterDnsChange(this.db, client, domain);
+  async refreshStatus() {
+    return afterAcknowledgement(async () => {
+      await this.op.apply({ invalidate: [this.key] });
+      const records = await this.records(), provider = this.op.provider;
+      const state = provider === "dnshe" ? computeDnsState(records)
+        : provider === "cloudflare" || provider === "huaweicloud" ? {
+          status: "已解析", has_dns: 1, dns_provider: provider === "cloudflare" ? "Cloudflare" : "HuaweiCloud",
+        } : undefined;
+      await this.op.apply({ caches: [{ key: this.key, value: JSON.stringify(records) }], state });
+    });
   }
 }
-
-export function dnsService(db: DatabaseManager) { return new DnsService(db); }

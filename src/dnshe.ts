@@ -157,6 +157,7 @@ export interface UpdateDnsRecordParams extends CreateDnsRecordParams {
  */
 export class DNSHEClient {
   requestSignal?: AbortSignal;
+  beforeRequest?: () => Promise<void>;
   private apiKey: string;
   private apiSecret: string;
   private baseUrl: string;
@@ -207,6 +208,7 @@ export class DNSHEClient {
     }
 
     try {
+      if (this.beforeRequest) await this.beforeRequest();
       const response = await providerFetch(url, options, this.requestSignal);
       if (!response.ok) {
         const errData = (await response.json().catch(() => ({}))) as Record<string, unknown>;

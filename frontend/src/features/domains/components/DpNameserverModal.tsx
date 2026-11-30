@@ -8,10 +8,10 @@
  * 关键行为对齐（逐行搬运，勿改）：
  * - DigitalPlat 的 NS 是**注册局级整组替换**：草稿改动只在本地，点「保存替换」才
  *   一次性 PUT 覆盖全部 NS；
- * - 打开时先秒显会话记忆（dpNsMemoRef）里的最近一次 NS，再向后端拉取；
+ * - 打开时读取后端按当前绑定核对的 NS 缓存；
  *   用户已开始编辑（dpNsDirtyRef）时不覆盖草稿；
  * - `force=true`（弹窗内刷新按钮）带 ?refresh=1 绕过后端 10 分钟缓存回源，且不预填记忆值；
- * - 保存成功后记忆新值、关闭弹窗，并回调 `onSaved` 刷新 DP 域名列表
+ * - 保存成功后关闭弹窗，并回调 `onSaved` 刷新 DP 域名列表
  *   （NS 变化会改 dns_provider / has_dns，需保持卡片展示一致）。
  *
  * NOTE: DP_DEFAULT_NS 在本文件定义并导出 —— App 内已无其它引用，归入本组件专属模块。
@@ -80,41 +80,38 @@ export function DpNameserverModal(props: DpNameserverModalProps) {
   const [dpNsLoading, setDpNsLoading] = useState(false);
   // 提交替换 NS 的保存态
   const [dpNsSaving, setDpNsSaving] = useState(false);
-  // 最近一次读到的 NS 会话记忆（按 domain.id）：再次打开先秒显旧值再后台同步，避免每次白等一次上游查询
-  const dpNsMemoRef = useRef<Record<number, string[]>>({});
+  const readGeneration = useRef(0);
   // 弹窗打开后用户是否改过草稿：改过后后台同步结果不覆盖，避免吞掉用户正在编辑的内容
   const dpNsDirtyRef = useRef(false);
 
-  // 打开 / 换域名时初始化（先秒显记忆值，再后台同步）
+  // Only the latest request for the open domain may populate the editor.
   useEffect(() => {
     if (open && domain) void handleDpOpenNsModal(domain);
+    return () => { readGeneration.current++; };
   }, [open, domain]);
 
-  // 打开「修改 NS」弹窗：先秒显（会话记忆的最近一次 NS / 无则空），再向后端拉取当前 NS
-  // 同步（GET /api/domains/:id/nameservers，后端有 10 分钟缓存，基本瞬时）。force=true 时
-  // 带 ?refresh=1 强制绕过缓存回源（弹窗内「刷新」按钮用），且不预填记忆值。
+  // A domain ID alone is not a safe cross-binding frontend cache key.
   const handleDpOpenNsModal = async (domain: Domain, force = false) => {
+    const generation = ++readGeneration.current;
     setDpNsInput("");
     dpNsDirtyRef.current = false;
-    const known = !force ? dpNsMemoRef.current[domain.id] : undefined;
-    setDpNsList(known ? [...known] : []);
+    setDpNsList([]);
     setDpNsLoading(true);
     try {
       const res = await apiFetch(`/api/domains/${domain.id}/nameservers${force ? "?refresh=1" : ""}`);
       const data = await res.json();
-      if (data.success && Array.isArray(data.nameservers)) {
+      if (generation === readGeneration.current && data.success && Array.isArray(data.nameservers)) {
         const fresh = data.nameservers.map((ns: unknown) => normalizeNs(String(ns))).filter(Boolean);
         // 用户已开始编辑草稿时不整体覆盖（记忆值保留），避免丢输入
         if (!dpNsDirtyRef.current) {
           setDpNsList(fresh);
-          dpNsMemoRef.current[domain.id] = fresh;
         }
       }
       // 拿不到当前 NS（如尚未生效/上游异常）也允许打开弹窗手动填写
     } catch {
       // 同上：保留草稿/记忆值由用户手动填写
     } finally {
-      setDpNsLoading(false);
+      if (generation === readGeneration.current) setDpNsLoading(false);
     }
   };
 
@@ -162,9 +159,7 @@ export function DpNameserverModal(props: DpNameserverModalProps) {
       });
       const data = await res.json();
       if (data.success) {
-        showToast("success", data.message || "NS 修改成功");
-        // 记忆新值：下次打开直接秒显，无需等待上游
-        dpNsMemoRef.current[domain.id] = nsList;
+        showToast(data.local_updated === false ? "warning" : "success", data.message || "NS 修改成功");
         onClose();
         // NS 变化会改 dns_provider / has_dns，刷新 DP 域名列表保持卡片展示一致
         onSaved();

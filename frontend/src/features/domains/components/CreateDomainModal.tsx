@@ -195,7 +195,10 @@ export function CreateDomainModal({
         domain,
       });
 
-      if (res.success && res.domain) {
+      if (res.success && res.local_updated === false) {
+        showToast("warning", res.message || "上游已确认添加，请刷新核对");
+        handleResetAndClose();
+      } else if (res.success && res.domain) {
         showToast("success", res.message || "域名添加成功！");
         setTxtVerifyInfo(null);
         setCreatedResult({

@@ -279,9 +279,11 @@ export async function runDailySyncAndRenewal(
                 AND (status='attempting' OR (status='confirmed' AND julianday(original_expiry)=julianday(?))) LIMIT 1`,
               [acc.id, subId, fullDomain, expiresAt]);
             if (journal) {
-              const probe = journal.status === "confirmed" && journal.new_expiry ? null : await client.getSubdomain(subId);
-              const confirmed = journal.status === "confirmed" && journal.new_expiry
-                ? journal.new_expiry : probe?.success ? probe.subdomain?.expires_at : undefined;
+               // Historical journal rows survive a rebind. Only the current
+               // client's matching domain can establish the current expiry.
+               const probe = await client.getSubdomain(subId);
+               const confirmed = probe.success && probe.subdomain?.id === subId && probe.subdomain.full_domain === fullDomain
+                 ? probe.subdomain.expires_at : undefined;
               if (confirmed && Date.parse(confirmed) > Date.parse(journal.original_expiry)) {
                 await confirmRenewal(observation, subId, fullDomain, alias, journal.original_expiry, confirmed, journal.request_token);
               } else await dbManager.writeLog("warning", "renew", `域名 [${fullDomain}] 有未确认续期，仅核对结果，不重复提交`);
@@ -292,10 +294,11 @@ export async function runDailySyncAndRenewal(
               (account_id,domain_id,full_domain,original_expiry,status,updated_at,request_token)
                SELECT ?,?,?,?,'attempting',?,? WHERE ${fence.sql}
                  AND EXISTS(SELECT 1 FROM domains_cache WHERE account_id=? AND id=? AND full_domain=?)
+                 AND NOT EXISTS(SELECT 1 FROM sync_renew_journal WHERE account_id=? AND domain_id=? AND full_domain=? AND status='attempting')
                ON CONFLICT DO UPDATE SET status='attempting',
                 updated_at=excluded.updated_at,request_token=excluded.request_token
                 WHERE sync_renew_journal.status='failed' RETURNING request_token`,
-               [acc.id, subId, fullDomain, expiresAt, Date.now(), requestToken, ...fence.bindings, acc.id, subId, fullDomain]);
+               [acc.id, subId, fullDomain, expiresAt, Date.now(), requestToken, ...fence.bindings, acc.id, subId, fullDomain, acc.id, subId, fullDomain]);
             if (claimed?.request_token !== requestToken) { await observation.assertCurrent(); continue; }
             const owned = await dbManager.firstRaw(`SELECT 1 FROM sync_renew_journal WHERE account_id=? AND domain_id=? AND full_domain=?
               AND original_expiry=? AND request_token=? AND status='attempting' AND ${fence.sql}
@@ -309,7 +312,7 @@ export async function runDailySyncAndRenewal(
               totalRenewSuccess++;
               await dbManager.writeLog("success", "renew", msg, renewResult);
             } else {
-               if (renewResult && !renewResult.success) await dbManager.executeRaw(`UPDATE sync_renew_journal SET status='failed',updated_at=?
+               if (renewResult?.success === false) await dbManager.executeRaw(`UPDATE sync_renew_journal SET status='failed',updated_at=?
                  WHERE request_token=? AND status='attempting' AND ${fence.sql}`, [Date.now(), requestToken, ...fence.bindings]);
               throw new Error(renewResult.message || "续期结果未知，后续只读核对，不重复提交");
             }

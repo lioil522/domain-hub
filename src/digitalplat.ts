@@ -191,6 +191,7 @@ export function normalizeDpName(name: string | undefined | null, domain: string)
  */
 export class DigitalPlatClient {
   requestSignal?: AbortSignal;
+  beforeRequest?: () => Promise<void>;
   private apiKey: string;
   private baseUrl = "https://domain-api.digitalplat.org/api/v1";
 
@@ -238,6 +239,7 @@ export class DigitalPlatClient {
       headers["If-Match"] = options.ifMatchEtag;
     }
 
+    if (this.beforeRequest) await this.beforeRequest();
     const response = await providerFetch(url.toString(), {
       method,
       headers,
@@ -310,7 +312,8 @@ export class DigitalPlatClient {
       "GET",
       `/domains/${encodeURIComponent(domain)}/dns/records`
     );
-    return Array.isArray(data) ? data : [];
+    if (!Array.isArray(data)) throw new Error("DigitalPlat DNS 记录列表无效，未更新记录");
+    return data;
   }
 
   /**
@@ -783,7 +786,8 @@ export class DigitalPlatClient {
   async getDomainNameservers(domain: string): Promise<string[]> {
     const domains = await this.listDomains();
     const hit = domains.find((d) => String(d.domain || d.name || "").trim() === String(domain).trim());
-    return (hit?.nameservers || []).map((ns) => String(ns));
+    if (!hit || !Array.isArray(hit.nameservers)) throw new Error("未取得该域名的权威 NS 列表，请刷新核对");
+    return hit.nameservers.map((ns) => String(ns));
   }
 
   /**

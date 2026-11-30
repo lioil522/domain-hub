@@ -585,7 +585,7 @@ export function useAppControllerView() {
       });
       const data = await res.json();
       if (data.success) {
-        showToast("success", "DNS 解析记录删除成功！");
+        showToast(data.local_updated === false ? "warning" : "success", data.message || "DNS 解析记录删除成功！");
         // 弹窗正显示该域名时递增 refreshToken 触发列表重拉（等价于原 reloadDnsRecords(domain)）
         if (dnsModalOpen && selectedDomain?.id === domain.id) {
           setDnsRefreshToken((n) => n + 1);

@@ -18,8 +18,8 @@ export class DnsheDnsAdapter implements DnsProviderAdapter {
     const dnsheClient = client as DNSHEClient;
     const name = normalizeDnsRecordName(String(input.name || ""), domain.full_domain);
     const res = await dnsheClient.createDnsRecord({
-      subdomain_id: domain.id,
       ...input,
+      subdomain_id: domain.id,
       name,
     } as CreateDnsRecordParams);
     return { success: Boolean(res?.success), message: res?.message, record: res?.record };
@@ -29,9 +29,9 @@ export class DnsheDnsAdapter implements DnsProviderAdapter {
     const dnsheClient = client as DNSHEClient;
     const name = normalizeDnsRecordName(String(input.name || ""), domain.full_domain);
     const res = await dnsheClient.updateDnsRecord({
+      ...input,
       subdomain_id: domain.id,
       record_id: recordId,
-      ...input,
       name,
     } as UpdateDnsRecordParams);
     return { success: Boolean(res?.success), message: res?.message };

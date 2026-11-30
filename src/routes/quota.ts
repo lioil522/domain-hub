@@ -16,12 +16,13 @@ export function registerQuotaRoutes(app: Hono<AppEnv>, deps: QuotaDeps) {
     try {
       if (!forceRefresh) {
         const cached = await db.getCache(QUOTA_CACHE_KEY);
-        if (cached) return c.json(successRes({ quotas: JSON.parse(cached) }));
+        if (cached) {
+          try { const quotas = JSON.parse(cached); if (Array.isArray(quotas)) return c.json(successRes({ quotas })); } catch { /* refresh invalid cache */ }
+        }
       }
       const { accounts, quotas } = await deps.fetchAllQuotas(db);
       if (accounts.length > 0) {
         await new LogService(new LogRepository(db)).write("success", "api", `查询了 ${accounts.length} 个账号的账户配额`);
-        await db.setCache(QUOTA_CACHE_KEY, JSON.stringify(quotas));
       }
       return c.json(successRes({ quotas }));
     } catch (e: unknown) {

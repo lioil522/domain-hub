@@ -1,9 +1,7 @@
 import type { Hono } from "hono";
 import type { AppEnv } from "./types";
 import type { AccountProvider } from "../db";
-import { DatabaseManager, QUOTA_CACHE_KEY } from "../db";
-import type { WebhookType } from "../cron";
-import { runDailySyncAndRenewal } from "../cron";
+import { DatabaseManager } from "../db";
 import { toASCII } from "../punycode";
 import { AccountRepository } from "../repositories/account-repository";
 import { DomainRepository } from "../repositories/domain-repository";
@@ -18,23 +16,21 @@ import { UNDELETABLE_STATUS, translateDeleteError } from "../services/domain-ope
 import { createDomainProviderAdapter } from "../providers/adapters";
 import { detectDnsProvider } from "../dns-provider";
 import { enqueueSyncAction } from "../services/sync-dispatch";
-import type { resyncAccountsInBackground } from "../services/account-sync-service";
 import { DomainCatalogRepository } from "../repositories/domain-catalog-repository";
 import { DomainCatalogService, CatalogQueryError } from "../services/domain-catalog-service";
 import { CATALOG_PROVIDERS, type CatalogProvider } from "../../shared/domain-catalog";
 import { CachedDnsSearchRepository } from "../repositories/cached-dns-search-repository";
+import { afterAcknowledgement, UNPUBLISHED } from "../db/dao/domain-observation";
+import { BindingChanged } from "../db/dao/account-observation";
+import { ConflictError } from "../errors";
+import { renewManually } from "../services/manual-renewal";
 
 function accountService(db: DatabaseManager) { return new AccountService(new AccountRepository(db)); }
 function domainService(db: DatabaseManager) { return new DomainService(new DomainRepository(db)); }
 function logService(db: DatabaseManager) { return new LogService(new LogRepository(db)); }
 function auditService(db: DatabaseManager) { return new AuditService(new AuditRepository(db)); }
 
-export interface DomainRouteDeps {
-  resyncAccountsInBackground: typeof resyncAccountsInBackground;
-  fetchAllQuotas: (db: DatabaseManager) => Promise<{ accounts: Array<{ id: number; alias: string }>; quotas: unknown[] }>;
-}
-
-export function registerDomainRoutes(app: Hono<AppEnv>, deps: DomainRouteDeps) {
+export function registerDomainRoutes(app: Hono<AppEnv>) {
   const catalog = (db: DatabaseManager) => new DomainCatalogService(new DomainCatalogRepository(db), new CachedDnsSearchRepository(db));
   app.get("/api/domains/summary", async c => {
     try {
@@ -128,7 +124,8 @@ export function registerDomainRoutes(app: Hono<AppEnv>, deps: DomainRouteDeps) {
         return c.json(errorRes("域名格式不正确", "bad_request"), 400);
       }
 
-      const { client, alias, provider } = await dbManager.getClientForAccount(accountId);
+      const { client, alias, provider, observation } = await dbManager.openAccountObservation(accountId);
+      client.beforeRequest = () => observation.assertCurrent();
       const adapter = createDomainProviderAdapter(provider, client);
 
       if (!adapter.createDomain) {
@@ -151,19 +148,12 @@ export function registerDomainRoutes(app: Hono<AppEnv>, deps: DomainRouteDeps) {
 
       const createdUpstream = result.data.domain;
       // 立即写入数据库缓存，无需等待定时同步
-      await dbManager.upsertAccountDomains(accountId, [createdUpstream]);
-
-      // 获取入库后的 Domain 实体以提供前端直接跳转解析所需的 domain_id
-      const domainRepo = new DomainRepository(dbManager);
-      const matched = await domainRepo.list(domainName, undefined, accountId);
-      const insertedDomain = matched.find(
-        (d) => d.full_domain.toLowerCase() === domainName.toLowerCase()
-      ) || matched[0];
+      const updated = await afterAcknowledgement(() => observation.commitCreated(createdUpstream));
 
       const nsList = result.data.nameservers || [];
       const msg = `已成功在 [${alias}] (${adapter.label}) 下添加域名 [${domainName}]！`;
       await logService(dbManager).write("success", "api", msg, { domain: domainName, nameservers: nsList });
-      await auditService(dbManager).write({
+      await auditService(dbManager).writeAcknowledged({
         actor: "session",
         action: "create",
         resourceType: "domain",
@@ -175,9 +165,9 @@ export function registerDomainRoutes(app: Hono<AppEnv>, deps: DomainRouteDeps) {
 
       return c.json(
         successRes({
-          message: msg,
-          domain: createdUpstream,
-          domain_id: insertedDomain?.id,
+          message: updated ? msg : UNPUBLISHED, local_updated: updated,
+          domain: updated ? createdUpstream : undefined,
+          domain_id: updated ? createdUpstream.id : undefined,
           nameservers: nsList,
         })
       );
@@ -302,26 +292,17 @@ export function registerDomainRoutes(app: Hono<AppEnv>, deps: DomainRouteDeps) {
     const dbManager = c.get("db");
     const domainId = parseInt(c.req.param("id"), 10);
     try {
-      const domainInfo = await domainService(dbManager).get(domainId);
-      if (!domainInfo) return c.json(errorRes("未在缓存中找到该域名的记录，请先同步数据", "not_found"), 404);
-
-      const { client, alias, provider } = await dbManager.getClientForAccount(domainInfo.account_id);
-      const adapter = createDomainProviderAdapter(provider, client);
-      const result = await adapter.renew(domainInfo);
-      if (!result.success) return c.json(errorRes(result.message || "续期失败", "not_supported"), 400);
-
-      const newExpiresAt = result.data?.newExpiresAt || "";
-      await domainService(dbManager).markRenewed(domainId, newExpiresAt);
-      await logService(dbManager).write("success", "api", `域名 [${domainInfo.full_domain}] (账户: ${alias}) 手动续期成功！新有效期至: ${newExpiresAt}`, result.data);
-      await auditService(dbManager).write({ actor: "session", action: "renew", resourceType: "domain", resourceId: String(domainId), provider, result: "success", details: result.data });
-      try {
-        const { accounts, quotas } = await deps.fetchAllQuotas(dbManager);
-        if (accounts.length > 0) await dbManager.setCache(QUOTA_CACHE_KEY, JSON.stringify(quotas));
-      } catch (e) {
-        console.error("续期后刷新配额缓存失败:", e);
-      }
-      return c.json(successRes({ message: "续期成功", new_expires_at: newExpiresAt }));
+      const op = await dbManager.openDomainObservation(domainId);
+      if (!op) return c.json(errorRes("未在缓存中找到该域名的记录，请先同步数据", "not_found"), 404);
+      const body = await c.req.json().catch(() => ({}));
+      if (body?.expected_expiry !== undefined && typeof body.expected_expiry !== "string") return c.json(errorRes("到期日参数无效"),400);
+      const result = await renewManually(dbManager, op, body?.expected_expiry);
+      await logService(dbManager).write("success", "api", `域名 [${op.domain.full_domain}] (账户: ${op.alias}) ${result.message}`);
+      await auditService(dbManager).writeAcknowledged({ actor: "session", action: "renew", resourceType: "domain", resourceId: String(domainId), provider: op.provider, result: "success", details: result });
+      if (result.local_updated) await afterAcknowledgement(async () => dbManager.refreshAccountQuotaCache(await op.quotaAccount()));
+      return c.json(successRes(result));
     } catch (e: unknown) {
+      if (e instanceof ConflictError) return c.json(errorRes(e.message,e.code),409);
       return c.json(errorRes(e instanceof Error ? e.message : "未知错误"), 400);
     }
   });
@@ -354,8 +335,9 @@ export function registerDomainRoutes(app: Hono<AppEnv>, deps: DomainRouteDeps) {
         // Empty body is handled uniformly by the confirmation check below.
       }
 
-      const domainInfo = await domainService(dbManager).get(domainId);
-      if (!domainInfo) return c.json(errorRes("未在缓存中找到该域名的记录，请先同步数据", "not_found"), 404);
+      const op = await dbManager.openDomainObservation(domainId);
+      if (!op) return c.json(errorRes("未在缓存中找到该域名的记录，请先同步数据", "not_found"), 404);
+      const domainInfo = op.domain;
 
       const expected = domainInfo.full_domain.toLowerCase();
       const got = toASCII(confirmDomain).toLowerCase();
@@ -363,8 +345,12 @@ export function registerDomainRoutes(app: Hono<AppEnv>, deps: DomainRouteDeps) {
         return c.json(errorRes("删除前必须输入完整域名进行确认", "confirm_required"), 400);
       }
 
-      const { client, alias, provider } = await dbManager.getClientForAccount(domainInfo.account_id);
+      const { alias, provider } = op, client = await op.client();
       const adapter = createDomainProviderAdapter(provider, client);
+      if (provider === "digitalplat" && domainInfo.status.toLowerCase() === "pendingdelete") {
+        await op.assertCurrent();
+        return c.json(successRes({ message: "域名已在待删除状态", full_domain: domainInfo.full_domain, local_updated: true }));
+      }
 
       // DNSHE retains a provider-specific business rule: a domain with live DNS records
       // cannot be deleted. The adapter owns provider calls; the route only enforces the rule.
@@ -390,24 +376,19 @@ export function registerDomainRoutes(app: Hono<AppEnv>, deps: DomainRouteDeps) {
       const result = await adapter.delete(domainInfo);
       if (result.success) {
         if (result.data?.pendingDelete) {
-          await dbManager.deleteCache(`api_cache:dns:${domainId}`);
-          await dbManager.updateDomainStatusAndDns(domainId, "pendingdelete", 0, domainInfo.dns_provider || "DigitalPlat");
+          const remote = domainInfo.remote_id || domainInfo.full_domain;
+          const updated = await afterAcknowledgement(() => op.apply({ invalidate: [`api_cache:dns:${domainId}`,`dp_ns:${remote}`,`dp_ns_sync:${remote}`],
+            state: { status: "pendingdelete", has_dns: 0, dns_provider: domainInfo.dns_provider || "DigitalPlat" } }));
           await logService(dbManager).write("warning", "operation", `域名 [${domainInfo.full_domain}] (账户: ${alias}) 已在 DigitalPlat 提交删除，进入 pendingdelete（DNS 已停用，7 天后正式释放）`);
-          await auditService(dbManager).write({ actor: "session", action: "delete", resourceType: "domain", resourceId: String(domainId), provider, result: "success", details: { pendingDelete: true } });
-          return c.json(successRes({ message: "域名已提交删除，进入 pendingdelete 状态（DNS 已停用，7 天后正式释放）", full_domain: domainInfo.full_domain }));
+          await auditService(dbManager).writeAcknowledged({ actor: "session", action: "delete", resourceType: "domain", resourceId: String(domainId), provider, result: "success", details: { pendingDelete: true, local_updated: updated } });
+          return c.json(successRes({ message: updated ? "域名已提交删除，进入 pendingdelete 状态（DNS 已停用，7 天后正式释放）" : UNPUBLISHED, local_updated: updated, full_domain: domainInfo.full_domain }));
         }
 
-        await domainService(dbManager).remove(domainId);
-        await dbManager.deleteCache(`api_cache:dns:${domainId}`);
+        const updated = await afterAcknowledgement(() => op.apply({ invalidate: [`api_cache:dns:${domainId}`], remove: true }));
         await logService(dbManager).write("warning", "operation", `域名 [${domainInfo.full_domain}] (账户: ${alias}) 已删除`, result);
-        await auditService(dbManager).write({ actor: "session", action: "delete", resourceType: "domain", resourceId: String(domainId), provider, result: "success" });
-        try {
-          const { accounts, quotas } = await deps.fetchAllQuotas(dbManager);
-          if (accounts.length > 0) await dbManager.setCache(QUOTA_CACHE_KEY, JSON.stringify(quotas));
-        } catch (e) {
-          console.error("删除后刷新配额缓存失败:", e);
-        }
-        return c.json(successRes({ message: "域名删除成功", full_domain: domainInfo.full_domain }));
+        await auditService(dbManager).writeAcknowledged({ actor: "session", action: "delete", resourceType: "domain", resourceId: String(domainId), provider, result: "success", details: { local_updated: updated } });
+        if (updated) await afterAcknowledgement(async () => dbManager.refreshAccountQuotaCache(await op.quotaAccount()));
+        return c.json(successRes({ message: updated ? "域名删除成功" : UNPUBLISHED, local_updated: updated, full_domain: domainInfo.full_domain }));
       }
 
       const reason = translateDeleteError(result.message || "");
@@ -416,6 +397,7 @@ export function registerDomainRoutes(app: Hono<AppEnv>, deps: DomainRouteDeps) {
       return c.json(errorRes(reason, "delete_forbidden"), 409);
     } catch (e: unknown) {
       const raw = e instanceof Error ? e.message : "未知错误";
+      if (e instanceof BindingChanged) return c.json(errorRes(raw,e.code),409);
       return c.json(errorRes(translateDeleteError(raw)), 400);
     }
   });
@@ -426,31 +408,32 @@ export function registerDomainRoutes(app: Hono<AppEnv>, deps: DomainRouteDeps) {
     const domainId = parseInt(c.req.param("id"), 10);
     if (!Number.isInteger(domainId) || domainId <= 0) return c.json(errorRes("无效的域名 ID", "bad_request"), 400);
     try {
-      const domainInfo = await domainService(dbManager).get(domainId);
-      if (!domainInfo) return c.json(errorRes("未在缓存中找到该域名的记录，请先同步数据", "not_found"), 404);
-      const { client, provider } = await dbManager.getClientForAccount(domainInfo.account_id);
-      const adapter = createDomainProviderAdapter(provider, client);
+      const op = await dbManager.openDomainObservation(domainId);
+      if (!op) return c.json(errorRes("未在缓存中找到该域名的记录，请先同步数据", "not_found"), 404);
+      const { domain: domainInfo, provider } = op;
+      if (provider !== "digitalplat") return c.json(errorRes("仅 DigitalPlat 域名支持查询 NS", "not_supported"), 400);
       const remoteId = String(domainInfo.remote_id || domainInfo.full_domain);
       const DP_NS_CACHE_TTL_S = 600;
       const cacheKey = `dp_ns:${remoteId}`;
       const syncKey = `dp_ns_sync:${remoteId}`;
       if (c.req.query("refresh") !== "1") {
-        const cached = await dbManager.getCache(cacheKey);
+        const cached = await op.cache(cacheKey);
         if (cached) {
           try { const cachedNs = JSON.parse(cached) as string[]; if (Array.isArray(cachedNs)) return c.json(successRes({ nameservers: cachedNs })); } catch {}
         }
-        const snapshot = await dbManager.getCache(syncKey);
+        const snapshot = await op.cache(syncKey);
         if (snapshot) {
           try { const snapNs = JSON.parse(snapshot) as string[]; if (Array.isArray(snapNs)) return c.json(successRes({ nameservers: snapNs })); } catch {}
         }
       }
-      const result = await adapter.getNameservers(domainInfo);
+      const result = await createDomainProviderAdapter(provider, await op.client()).getNameservers(domainInfo);
       if (!result.success || !result.data) return c.json(errorRes(result.message || "仅 DigitalPlat 域名支持在此查询 NS", "not_supported"), 400);
       const nameservers = result.data.nameservers;
-      await dbManager.setCache(cacheKey, JSON.stringify(nameservers), DP_NS_CACHE_TTL_S);
-      await dbManager.setCache(syncKey, JSON.stringify(nameservers));
+      const value = JSON.stringify(nameservers);
+      await op.apply({ caches: [{key: cacheKey, value, ttl: DP_NS_CACHE_TTL_S}, {key: syncKey, value}] });
       return c.json(successRes({ nameservers }));
     } catch (e: unknown) {
+      if (e instanceof BindingChanged) return c.json(errorRes(e.message, e.code),409);
       return c.json(errorRes(e instanceof Error ? e.message : "未知错误"), 400);
     }
   });
@@ -474,24 +457,26 @@ export function registerDomainRoutes(app: Hono<AppEnv>, deps: DomainRouteDeps) {
       }
       if (nameservers.length === 0) return c.json(errorRes("nameservers 内容无效：至少需要 1 条合法 NS 主机名", "bad_request"), 400);
 
-      const domainInfo = await domainService(dbManager).get(domainId);
-      if (!domainInfo) return c.json(errorRes("未在缓存中找到该域名的记录，请先同步数据", "not_found"), 404);
+      const op = await dbManager.openDomainObservation(domainId);
+      if (!op) return c.json(errorRes("未在缓存中找到该域名的记录，请先同步数据", "not_found"), 404);
+      const domainInfo = op.domain;
       if (/pendingdelete/i.test(String(domainInfo.status || ""))) return c.json(errorRes("该域名处于 pendingdelete（待删除）状态，不允许修改 NS", "forbidden"), 409);
 
-      const { client, alias, provider } = await dbManager.getClientForAccount(domainInfo.account_id);
+      const { alias, provider } = op, client = await op.client();
       const adapter = createDomainProviderAdapter(provider, client);
       const result = await adapter.updateNameservers(domainInfo, nameservers);
       if (!result.success) return c.json(errorRes(result.message || "仅 DigitalPlat 域名支持在此修改 NS", "not_supported"), 400);
 
       const remoteId = String(domainInfo.remote_id || domainInfo.full_domain);
-      await dbManager.setCache(`dp_ns:${remoteId}`, JSON.stringify(nameservers), 600);
-      await dbManager.setCache(`dp_ns_sync:${remoteId}`, JSON.stringify(nameservers));
+      const value = JSON.stringify(nameservers);
       const dnsProvider = detectDnsProvider(nameservers);
       const hostedHere = dnsProvider === "DigitalPlat";
-      await dbManager.updateDomainStatusAndDns(domainId, String(domainInfo.status || "ok"), hostedHere ? 1 : 0, dnsProvider);
+      const updated = await afterAcknowledgement(() => op.apply({ caches: [{key: `dp_ns:${remoteId}`,value,ttl: 600},{key: `dp_ns_sync:${remoteId}`,value}],
+        state: { has_dns: hostedHere ? 1 : 0, dns_provider: dnsProvider } }));
       await logService(dbManager).write("warning", "operation", `域名 [${domainInfo.full_domain}] (账户: ${alias}) NS 已修改为: ${nameservers.join(", ")}`);
-      await auditService(dbManager).write({ actor: "session", action: "update", resourceType: "domain_nameservers", resourceId: String(domainId), provider, result: "success", details: { nameservers } });
-      return c.json(successRes({ message: `NS 已修改为 ${nameservers.join(" / ")}（解析生效通常需要数分钟到数小时）`, nameservers, dns_provider: dnsProvider, has_dns: hostedHere ? 1 : 0 }));
+      await auditService(dbManager).writeAcknowledged({ actor: "session", action: "update", resourceType: "domain_nameservers", resourceId: String(domainId), provider, result: "success", details: { nameservers, local_updated: updated } });
+      return c.json(successRes(updated ? { message: `NS 已修改为 ${nameservers.join(" / ")}（解析生效通常需要数分钟到数小时）`, local_updated: true, nameservers, dns_provider: dnsProvider, has_dns: hostedHere ? 1 : 0 }
+        : { message: UNPUBLISHED, local_updated: false }));
     } catch (e: unknown) {
       return c.json(errorRes(e instanceof Error ? e.message : "未知错误"), 400);
     }
@@ -535,19 +520,15 @@ export function registerDomainRoutes(app: Hono<AppEnv>, deps: DomainRouteDeps) {
         return c.json(errorRes("请至少填写 注册时间 / 到期时间 / 来源 之一；全部清除请用恢复自动查询", "bad_request"), 400);
       }
 
-      const domainInfo = await domainService(dbManager).get(domainId);
-      if (!domainInfo) {
+      const op = await dbManager.openDomainObservation(domainId);
+      if (!op) {
         return c.json(errorRes("未在缓存中找到该域名的记录，请先同步数据", "not_found"), 404);
       }
-      const { provider } = await dbManager.getClientForAccount(domainInfo.account_id);
+      const { domain: domainInfo, provider } = op;
       if (provider !== "cloudflare") {
         return c.json(errorRes("仅 Cloudflare 托管 zone 支持日期手动覆盖", "not_supported"), 400);
       }
-      await dbManager.upsertDateOverride(domainInfo.account_id, domainInfo.full_domain, {
-        registered_at: registered || null,
-        expires_at: expiry || null,
-        source: source || null
-      });
+      await op.dateOverride({ registered_at: registered, expires_at: expiry, source });
       await logService(dbManager).write("info", "operation", `域名 [${domainInfo.full_domain}] 日期手动覆盖已保存`);
       await auditService(dbManager).write({ actor: "session", action: "update", resourceType: "domain_date_override", resourceId: String(domainId), provider, result: "success", details: { registered_at: registered || null, expires_at: expiry || null, source: source || null } });
       return c.json(successRes({ message: "手动覆盖已保存，将随账号同步" }));
@@ -564,15 +545,15 @@ export function registerDomainRoutes(app: Hono<AppEnv>, deps: DomainRouteDeps) {
       return c.json(errorRes("无效的域名 ID", "bad_request"), 400);
     }
     try {
-      const domainInfo = await domainService(dbManager).get(domainId);
-      if (!domainInfo) {
+      const op = await dbManager.openDomainObservation(domainId);
+      if (!op) {
         return c.json(errorRes("未在缓存中找到该域名的记录", "not_found"), 404);
       }
-      const { provider } = await dbManager.getClientForAccount(domainInfo.account_id);
+      const { domain: domainInfo, provider } = op;
       if (provider !== "cloudflare") {
         return c.json(errorRes("仅 Cloudflare 托管 zone 支持日期手动覆盖", "not_supported"), 400);
       }
-      await dbManager.deleteDateOverride(domainInfo.account_id, domainInfo.full_domain);
+      await op.dateOverride(null);
       await logService(dbManager).write("info", "operation", `域名 [${domainInfo.full_domain}] 日期手动覆盖已清除`);
       await auditService(dbManager).write({ actor: "session", action: "delete", resourceType: "domain_date_override", resourceId: String(domainId), provider, result: "success" });
       return c.json(successRes({ message: "已清除手动覆盖，恢复自动查询" }));

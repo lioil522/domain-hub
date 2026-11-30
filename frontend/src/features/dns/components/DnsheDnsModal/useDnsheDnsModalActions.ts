@@ -1,4 +1,4 @@
-import type { FormEvent, KeyboardEvent } from "react";
+import { useRef, type FormEvent, type KeyboardEvent } from "react";
 import type { ApiFetch } from "../../../../api/client";
 import type { Domain } from "../../../../types/domain";
 import type { DnsRecord } from "../../../../types/dns";
@@ -40,9 +40,11 @@ export function useDnsheDnsModalActions({
   } = state;
 
   const currentDomain = domain;
+  const opened = useRef<Domain | null>(null), readGeneration = useRef(0);
 
   // 打开 DNS 管理面板
   const handleOpenDnsModal = async (domain: Domain, forceRefresh = false) => {
+    opened.current = domain;
     setDnsRecords([]);
     setDnsFormOpen(false);
 
@@ -74,6 +76,8 @@ export function useDnsheDnsModalActions({
 
   // 拉取解析记录列表（只刷新列表，不重置弹窗内已展开的表单与批量结果）
   const reloadDnsRecords = async (domain: Domain, forceRefresh = false) => {
+    if (opened.current && (opened.current.id !== domain.id || opened.current.account_id !== domain.account_id)) return;
+    const generation = ++readGeneration.current;
     setLoadingDns(true);
     // 记录集合变了，之前的勾选与行内编辑都可能指向已不存在的行，一并作废
     setSelectedDnsKeys(new Set());
@@ -84,6 +88,7 @@ export function useDnsheDnsModalActions({
     try {
       const res = await apiFetch(`/api/domains/${domain.id}/dns${forceRefresh ? "?refresh=1" : ""}`);
       const data = await res.json();
+      if (generation !== readGeneration.current) return;
       if (data.success) {
         const records: DnsRecord[] = data.records || [];
         setDnsRecords(records);
@@ -93,9 +98,9 @@ export function useDnsheDnsModalActions({
         showToast("error", data.message || "加载 DNS 解析记录失败");
       }
     } catch (e) {
-      showToast("error", "加载 DNS 记录发生网络异常");
+      if (generation === readGeneration.current) showToast("error", "加载 DNS 记录发生网络异常");
     } finally {
-      setLoadingDns(false);
+      if (generation === readGeneration.current) setLoadingDns(false);
     }
   };
 
@@ -124,7 +129,7 @@ export function useDnsheDnsModalActions({
       });
       const data = await res.json();
       if (data.success) {
-        showToast("success", "DNS 解析记录创建成功！");
+        showToast(data.local_updated === false ? "warning" : "success", data.message || "DNS 解析记录创建成功！");
         setNewDnsName("");
         setNewDnsContent("");
         setDnsFormOpen(false);
@@ -176,7 +181,7 @@ export function useDnsheDnsModalActions({
       });
       const data = await res.json();
       if (data.success) {
-        showToast("success", "DNS 解析记录修改成功！");
+        showToast(data.local_updated === false ? "warning" : "success", data.message || "DNS 解析记录修改成功！");
         setEditingDnsKey(null);
         reloadDnsRecords(currentDomain);
         onDomainsChanged();

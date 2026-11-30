@@ -12,6 +12,7 @@ export interface SubdomainVerifyInfo {
 }
 
 export interface CreateDomainResponse {
+  local_updated?: boolean;
   domain?: Domain;
   nameservers?: string[];
   message?: string;
@@ -33,8 +34,8 @@ export const domainsApi = {
   syncProvider(apiFetch: ApiFetch, provider: string) {
     return apiJson(apiFetch, `/api/providers/${encodeURIComponent(provider)}/sync`, { method: "POST" });
   },
-  renew(apiFetch: ApiFetch, id: number) {
-    return apiJson(apiFetch, `/api/domains/${id}/renew`, { method: "POST" });
+  renew(apiFetch: ApiFetch, id: number, expectedExpiry?: string) {
+    return apiJson(apiFetch, `/api/domains/${id}/renew`, { method: "POST", headers: jsonHeaders, body: JSON.stringify({ expected_expiry: expectedExpiry }) });
   },
   remove(apiFetch: ApiFetch, id: number, body?: Record<string, unknown>) {
     return apiJson(apiFetch, `/api/domains/${id}/delete`, { method: "POST", headers: jsonHeaders, body: body ? JSON.stringify(body) : undefined });

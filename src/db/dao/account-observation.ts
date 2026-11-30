@@ -24,6 +24,13 @@ export class AccountObservation {
   async assertCurrent() {
     if (!await this.#db.prepare(`SELECT 1 WHERE ${this.fence.sql}`).bind(...this.fence.bindings).first()) throw new BindingChanged();
   }
+  async commitCreated(row: UpstreamSubdomain) {
+    const fence = { sql: `${this.fence.sql} AND NOT EXISTS(SELECT 1 FROM domains_cache WHERE id=?
+      AND (account_id<>? OR full_domain<>? COLLATE NOCASE OR (remote_id IS NOT NULL AND remote_id IS NOT ?)))`,
+      bindings: [...this.fence.bindings,row.id,this.id,row.full_domain,row.remote_id ?? null] };
+    const result = await buildDomainUpsert(this.#db, this.id, row, fence).run();
+    if (!result.meta.changes) throw new BindingChanged();
+  }
   // Avoid holding an account's entire DNS response history in Worker memory.
   // Overflow is private to this invocation and never matches DNS cache reads.
   async warm(key: string, value: string) {

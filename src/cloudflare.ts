@@ -218,6 +218,7 @@ export function mapZoneToUpstream(zone: CfZoneInfo): UpstreamSubdomain {
  */
 export class CloudflareClient {
   requestSignal?: AbortSignal;
+  beforeRequest?: () => Promise<void>;
   credentialFingerprint?: string;
   private apiToken: string;
   private baseUrl = "https://api.cloudflare.com/client/v4";
@@ -244,6 +245,7 @@ export class CloudflareClient {
       }
     }
 
+    if (this.beforeRequest) await this.beforeRequest();
     const response = await providerFetch(url.toString(), {
       method,
       headers: {
@@ -393,8 +395,10 @@ export class CloudflareClient {
         `/zones/${encodeURIComponent(String(zoneId))}/dns_records`,
         { page, per_page: 100 }
       );
-      records.push(...(results || []).map(mapCfRecord));
-      if (!results || results.length < 100) break;
+      if (!Array.isArray(results)) throw new Error("Cloudflare DNS 记录列表无效，未更新记录");
+      records.push(...results.map(mapCfRecord));
+      if (results.length < 100) break;
+      if (page === 50) throw new Error("Cloudflare DNS 记录分页未完成");
       page++;
     }
     // 合并 Worker 绑定信息（失败不阻塞解析记录返回）

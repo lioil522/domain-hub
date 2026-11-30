@@ -138,9 +138,10 @@ export class SyncWorkQueue {
       committed() { work.cursor = serialized; work.failures = 0; },
     };
   }
-  async checkpoint(work: SyncWork, cursor: SyncCursor, writes?: (guard: SyncFence) => D1PreparedStatement[]) {
+  async checkpoint(work: SyncWork, cursor: SyncCursor, writes?: (guard: SyncFence) => D1PreparedStatement[], required?: SyncFence) {
     const plan = this.planCheckpoint(work, cursor);
-    const results = await this.db.batch([...(writes?.(plan.guard) ?? []), plan.statement(this.db)]);
+    const guard = required ? { sql: `(${plan.guard.sql}) AND (${required.sql})`, bindings: [...plan.guard.bindings,...required.bindings] } : plan.guard;
+    const results = await this.db.batch([...(writes?.(guard) ?? []), plan.statement(this.db,guard)]);
     if (results.at(-1)?.meta.changes !== 1) throw new ConflictError("同步租约已失效，未推进检查点", "sync_lease_expired");
     plan.committed();
   }
@@ -168,8 +169,9 @@ export class SyncWorkQueue {
     const fence = this.guard(work, this.now());
     return !!await this.db.prepare(`SELECT 1 FROM sync_renew_journal
       WHERE account_id=? AND domain_id=? AND full_domain=? AND original_expiry=? AND status='attempting'
-        AND request_token=? AND ${fence.sql}`)
-      .bind(work.account_id, domain.id, domain.full_domain, domain.expires_at || "", work.lease_token, ...fence.bindings).first();
+        AND request_token=? AND ${fence.sql} AND EXISTS(SELECT 1 FROM domains_cache WHERE account_id=? AND id=? AND full_domain=? AND expires_at=?)`)
+      .bind(work.account_id, domain.id, domain.full_domain, domain.expires_at || "", work.lease_token, ...fence.bindings,
+        work.account_id, domain.id, domain.full_domain, domain.expires_at || "").first();
   }
   async writeDomains(work: SyncWork, next: SyncCursor) {
     await this.checkpoint(work, next, guard => [

@@ -61,6 +61,10 @@
 
 ## 下一步
 
-- 真实浏览器分段恢复 E2E 与云端维护窗口验收。
+**2026-11-30 隔离验收更新：** `scripts/browser-restore-smoke.mjs` 在独立 Chromium 配置目录和临时 Node/SQLite 服务中实际选择 JSON 文件、预览、刷新续传并确认合并。601 条合成自定义域名：第 0 块提交后阻断下一块，刷新／重选文件复用同一会话；确认前业务域名数为 0，确认后为 601，暂存块已清除。随后 `VACUUM INTO` 到独立目录，使用同一测试 AES_KEY 重启，验证原会话、业务行与 `integrity_check`。未读取或恢复生产数据。
+
+复查：先 `npm run build:node`、`npm --prefix frontend run build:selfhost`，设置 `CHROME_PATH` 为本机 Chromium 可执行文件；`PLAYWRIGHT_MODULE` 可指向工作区外已安装的 `playwright-core/index.mjs`，`SMOKE_TEMP` 可指定临时目录。运行 `node scripts/browser-restore-smoke.mjs`。此项需要浏览器，仅作为本地验收，不是 CI 的隐式依赖。
+
+- 生产数据库和密钥的灾备演练、云端维护窗口验收仍需单独授权。
 - 持久后台同步执行器、租约、自动恢复及失败重试。
 - 备份自然键映射/冲突解决、通知 outbox 与 CI 发布门禁。

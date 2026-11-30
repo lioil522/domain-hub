@@ -18,5 +18,12 @@ export async function exerciseObservedSync(db: D1Database) {
   catch (e) { if (!(e instanceof BindingChanged)) throw e; }
   if (await manager.getCache(key) !== large || !(await manager.getDomainById(domain.id)) ||
     await manager.firstRaw("SELECT 1 FROM cache WHERE key GLOB 'sync_warm:*' LIMIT 1")) throw new Error("Mixed bindings or leaked staged cache");
+  const interactive = (await manager.openDomainObservation(domain.id))!;
+  await interactive.apply({ caches: [{ key, value: "[]" }], state: { has_dns: 1, dns_provider: "system" } });
+  if (await interactive.cache(key) !== "[]") throw new Error("Interactive D1 batch did not publish");
+  await manager.executeRaw("UPDATE domains_cache SET remote_id='different-target' WHERE id=?", [domain.id]);
+  try { await interactive.apply({ invalidate: [key], remove: true }); throw new Error("Stale interactive deletion committed"); }
+  catch (e) { if (!(e instanceof BindingChanged)) throw e; }
+  if (!await manager.getDomainById(domain.id) || await manager.getCache(key) !== "[]") throw new Error("Stale D1 domain/cache fence");
   return { complete: true };
 }

@@ -299,6 +299,7 @@ const DNSPOD_LINE_MAP: Record<string, string> = {
  */
 export class DnspodClient {
   requestSignal?: AbortSignal;
+  beforeRequest?: () => Promise<void>;
   private secretId: string;
   private secretKey: string;
   private baseUrl = `https://${DNSPOD_ENDPOINT}`;
@@ -323,6 +324,7 @@ export class DnspodClient {
     );
 
     let response: Response;
+    if (this.beforeRequest) await this.beforeRequest();
     try {
       response = await providerFetch(`${this.baseUrl}/`, {
         method: "POST",
@@ -492,9 +494,11 @@ export class DnspodClient {
         Offset: offset,
         Limit: DNSPOD_PAGE_SIZE,
       });
-      const list = Array.isArray(res.RecordList) ? res.RecordList : [];
+      if (!Array.isArray(res.RecordList)) throw new Error("DNSPod 解析记录列表无效，未更新记录");
+      const list = res.RecordList;
       records.push(...list.map((rec) => mapDnspodRecord(rec, domainName)));
       if (list.length < DNSPOD_PAGE_SIZE) break;
+      if (page + 1 === DNSPOD_MAX_PAGES) throw new Error("DNSPod 记录分页未完成");
       offset += DNSPOD_PAGE_SIZE;
     }
     return { success: true, records };

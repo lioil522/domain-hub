@@ -150,10 +150,7 @@ registerAccountRoutes(app, {
 
 registerCustomGroupRoutes(app, { accountService });
 
-registerDomainRoutes(app, {
-  resyncAccountsInBackground,
-  fetchAllQuotas,
-});
+registerDomainRoutes(app);
 
 registerDnsRoutes(app, { sleep });
 registerWhoisRoutes(app, {

@@ -206,8 +206,11 @@ async function runTests() {
     ]);
     console.log("  ✓ 修改多值 RecordSet 中的某一行时，只替换该行，同组其余值完整保留");
 
-    // 2.4 测试精准删除：删除下标 #0（即 47.57.187.226）
-    await client.deleteDnsRecord("zone-123", `${rsId}#0`);
+    // 2.4 删除以原值定位，服务器调整顺序也不影响。
+    const selected = (await client.listDnsRecords("zone-123")).records!.find(r => r.content === "47.57.187.226")!;
+    const [first, second] = memoryRecordSets[0].records;
+    memoryRecordSets[0].records.splice(0, 2, second, first);
+    await client.deleteDnsRecord("zone-123", selected.id);
     assert.equal(memoryRecordSets.length, 1);
     assert.deepEqual(memoryRecordSets[0].records, [
       "1.1.1.1",
@@ -219,7 +222,13 @@ async function runTests() {
 
     // 2.5 测试彻底删除：当只剩 1 项时删除
     memoryRecordSets[0].records = ["1.1.1.1"];
-    await client.deleteDnsRecord("zone-123", `${rsId}#0`);
+    const last = (await client.listDnsRecords("zone-123")).records![0];
+    // A value initially displayed alone may have new siblings when clicked.
+    memoryRecordSets[0].records.push("192.0.2.23");
+    await client.deleteDnsRecord("zone-123", last.id);
+    assert.deepEqual(memoryRecordSets[0].records, ["192.0.2.23"]);
+    const newLast = (await client.listDnsRecords("zone-123")).records![0];
+    await client.deleteDnsRecord("zone-123", newLast.id);
     assert.equal(memoryRecordSets.length, 0);
     console.log("  ✓ 当多值 RecordSet 只剩 1 项时删除，正确触发上游整条 DELETE");
 
@@ -343,6 +352,14 @@ async function runTests() {
       "1.2.3.4",
     ]);
     console.log("  ✓ 真实截图场景 2：行内修改改名为已有主机名，先加后删安全完成并入");
+
+    const toMove = (await client.listDnsRecords("zone-123")).records![0];
+    const beforeMove = [...memoryRecordSets[0].records];
+    await assert.rejects(() => client.updateDnsRecord({
+      zoneId: "zone-123", zoneName: "example.com", record_id: toMove.id,
+      type: "A", name: "hk", content: toMove.content, line: "other_view",
+    }), /原记录值未删除/);
+    assert.deepEqual(memoryRecordSets[0].records, beforeMove);
 
   } finally {
     globalThis.fetch = originalFetch;

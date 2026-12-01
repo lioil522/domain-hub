@@ -247,17 +247,32 @@ function stripTrailingDot(value: string): string {
  * 把 Recordset 展开为与 DNSHE 一致的内部形状
  *
  * NOTE: Recordset 是多值合并模型（一条记录最多 20 个值），面板按「一条一值」展示，
- * 所以一条 Recordset 会展开成 N 行 —— 每行共用同一个 recordset id，编辑任一行都会
- * 覆盖整条 Recordset 的所有值。这与 DigitalPlat 的处理方式一致。
+ * 每行标识同时绑定 RecordSet ID 和上游原始值，不依赖上游返回顺序。
  *
  * 华为云把 MX / SRV 的优先级写在值的前缀里（`10 mail.example.com.`），与阿里云相同。
  */
-function mapHuaweiRecordSet(rs: HuaweiRecordSet): DnsRecordInfo[] {
+const huaweiValueId = async (recordSetId: string, rawValue: string) => `${recordSetId}#v1:${await sha256Hex(rawValue)}`;
+const huaweiValuePattern = /^([^#]+)#v1:([a-f0-9]{64})$/;
+const staleHuaweiValue = () => new Error("华为云记录值已变更或无法确认，请刷新解析记录后重试");
+
+export function isHuaweiValueId(id: unknown): boolean {
+  return typeof id === "string" && huaweiValuePattern.test(id);
+}
+
+async function findHuaweiValue(records: string[], digest: string): Promise<number> {
+  const digests = await Promise.all(records.map(sha256Hex));
+  const index = digests.indexOf(digest);
+  if (index < 0 || digests.lastIndexOf(digest) !== index) throw staleHuaweiValue();
+  return index;
+}
+
+async function mapHuaweiRecordSet(rs: HuaweiRecordSet): Promise<DnsRecordInfo[]> {
   const name = stripTrailingDot(rs.name);
   const type = String(rs.type || "").toUpperCase();
   const ttl = Number(rs.ttl) > 0 ? Number(rs.ttl) : 300;
 
-  return (Array.isArray(rs.records) ? rs.records : []).map((raw, idx) => {
+  if (!Array.isArray(rs.records) || rs.records.some(value => typeof value !== "string")) throw staleHuaweiValue();
+  return Promise.all(rs.records.map(async raw => {
     const value = String(raw || "");
     let priority: number | null = null;
     if (type === "MX" || type === "SRV") {
@@ -265,8 +280,7 @@ function mapHuaweiRecordSet(rs: HuaweiRecordSet): DnsRecordInfo[] {
       if (m) priority = Number(m[1]);
     }
     return {
-      // 同一 Recordset 的多值共享 id —— 前端按行渲染，末尾追加下标避免 React key 冲突
-      id: rs.records.length > 1 ? `${rs.id}#${idx}` : rs.id,
+      id: await huaweiValueId(rs.id, raw),
       name,
       type,
       // NOTE: 华为云的值带尾点（target 类记录），前端展示与其余托管商保持一致去掉
@@ -278,7 +292,7 @@ function mapHuaweiRecordSet(rs: HuaweiRecordSet): DnsRecordInfo[] {
       line: rs.line ? String(rs.line) : null,
       proxied: false,
     };
-  });
+  }));
 }
 
 /**
@@ -543,7 +557,7 @@ export class HuaweiCloudClient {
     const rawList = await this.listAllRawRecordSets(id);
     const records: DnsRecordInfo[] = [];
     for (const rs of rawList) {
-      records.push(...mapHuaweiRecordSet(rs));
+      records.push(...await mapHuaweiRecordSet(rs));
     }
     return { success: true, records };
   }
@@ -564,7 +578,7 @@ export class HuaweiCloudClient {
         "GET",
         `/v2/zones/${encodeURIComponent(String(zoneId))}/recordsets/${encodeURIComponent(id)}`
       );
-      if (res && res.id) return res;
+      if (res?.id === id && (res.zone_id == null || res.zone_id === String(zoneId))) return res;
     } catch {
       // 容错降级
     }
@@ -575,7 +589,7 @@ export class HuaweiCloudClient {
         "GET",
         `/v2/recordsets/${encodeURIComponent(id)}`
       );
-      if (res && res.id) return res;
+      if (res?.id === id && res.zone_id === String(zoneId)) return res;
     } catch {
       // 容错降级
     }
@@ -583,7 +597,7 @@ export class HuaweiCloudClient {
     // 3. 兜底：直接拉取该 zone 下的 recordsets 列表在本地匹配
     try {
       const list = await this.listAllRawRecordSets(zoneId);
-      const found = list.find((rs) => rs.id === id);
+      const found = list.find((rs) => rs.id === id && (rs.zone_id == null || rs.zone_id === String(zoneId)));
       if (found) return found;
     } catch {
       // 容错
@@ -768,7 +782,7 @@ export class HuaweiCloudClient {
         success: true,
         record: res?.id
           ? {
-              id: res.id,
+              id: await huaweiValueId(res.id, (payload.records as string[])[0]),
               name: stripTrailingDot(res.name),
               type: String(res.type || params.type).toUpperCase(),
               content: params.content,
@@ -811,11 +825,10 @@ export class HuaweiCloudClient {
 
       // 若已经包含该记录值，直接幂等返回成功
       if (existingRecords.includes(formattedVal)) {
-        const valIdx = existingRecords.indexOf(formattedVal);
         return {
           success: true,
           record: {
-            id: existingRecords.length > 1 ? `${existing.id}#${valIdx}` : existing.id,
+            id: await huaweiValueId(existing.id, formattedVal),
             name: stripTrailingDot(existing.name),
             type: String(existing.type).toUpperCase(),
             content: params.content,
@@ -852,7 +865,7 @@ export class HuaweiCloudClient {
       return {
         success: true,
         record: {
-          id: `${existing.id}#${updatedRecords.length - 1}`,
+          id: await huaweiValueId(existing.id, formattedVal),
           name: stripTrailingDot(existing.name),
           type: String(existing.type).toUpperCase(),
           content: params.content,
@@ -1049,12 +1062,25 @@ export class HuaweiCloudClient {
     line?: string;
   }): Promise<ActionResponse> {
     const rawId = String(params.record_id);
-    const [recordSetId, idxStr] = rawId.split("#");
-    const targetIdx = idxStr !== undefined && idxStr !== "" ? parseInt(idxStr, 10) : -1;
+    const valueRef = huaweiValuePattern.exec(rawId);
+    const [recordSetId, idxStr, extra] = rawId.split("#");
+    if (extra !== undefined || (idxStr !== undefined && !valueRef && !/^\d+$/.test(idxStr))) throw staleHuaweiValue();
 
     const existing = await this.getRecordSetById(params.zoneId, recordSetId);
     if (!existing) {
       throw new Error("未在上游找到该解析记录（可能已被删除），请刷新记录列表后重试");
+    }
+    const values = this.confirmedRecords(existing);
+    let targetIdx: number;
+    if (valueRef) targetIdx = await findHuaweiValue(values, valueRef[2]);
+    else if (params.originContent !== undefined) {
+      // Older edit requests still carry the displayed original value.
+      const original = formatHuaweiRecordContent(existing.type, params.originContent, params.priority);
+      targetIdx = values.indexOf(original);
+      if (targetIdx < 0 || values.lastIndexOf(original) !== targetIdx) throw staleHuaweiValue();
+    } else {
+      targetIdx = idxStr === undefined && values.length === 1 ? 0 : Number(idxStr);
+      if (!Number.isSafeInteger(targetIdx) || targetIdx >= values.length) throw staleHuaweiValue();
     }
 
     const type = String(params.type || existing.type || "").trim().toUpperCase();
@@ -1071,7 +1097,7 @@ export class HuaweiCloudClient {
     const typeChanged = existing.type.toUpperCase() !== type;
     const existingLine = existing.line || "default";
     const targetLine = params.line && params.line !== "default" ? params.line : "default";
-    const lineChanged = existingLine !== targetLine;
+    const lineChanged = !isHuaweiLineEqual(existingLine, targetLine);
 
     // 当主机记录 (name)、类型 (type) 或解析线路 (line) 改变时，属于 RecordSet 跨归属迁移
     if (nameChanged || typeChanged || lineChanged) {
@@ -1089,37 +1115,15 @@ export class HuaweiCloudClient {
         priority: params.priority,
         line: params.line,
       });
+      const destination = huaweiValuePattern.exec(String(createRes.record?.id ?? ""));
+      if (!createRes.success || !destination || destination[1] === recordSetId) {
+        throw new Error("未能确认华为云目标记录集，原记录值未删除，请刷新核对");
+      }
 
-      // 2. 目标确认添加/合并成功后，再从原 RecordSet 中剥离旧值或删除旧记录
+      // 2. Re-read before removing the matched source value; it may have
+      // moved or disappeared while the target was being created.
       try {
-        const existingRecords = Array.isArray(existing.records) ? [...existing.records] : [];
-        if (existingRecords.length > 1) {
-          // 优先按记录值内容比对匹配要移除的项，防止批量连续修改时下标漂移（Index Drift）
-          const valToFind = formatHuaweiRecordContent(existing.type, params.originContent || params.content, params.priority);
-          let removeIdx = existingRecords.indexOf(valToFind);
-          if (removeIdx === -1 && targetIdx >= 0 && targetIdx < existingRecords.length) {
-            removeIdx = targetIdx;
-          }
-
-          if (removeIdx >= 0 && removeIdx < existingRecords.length) {
-            existingRecords.splice(removeIdx, 1);
-          }
-
-          if (existingRecords.length > 0) {
-            const putOldBody: Record<string, unknown> = {
-              ttl: Number(existing.ttl) >= 300 ? Number(existing.ttl) : 300,
-              records: existingRecords,
-            };
-            await this.request("PUT", `/v2/zones/${encodeURIComponent(params.zoneId)}/recordsets/${encodeURIComponent(recordSetId)}`, {
-              body: putOldBody,
-            });
-          } else {
-            await this.request("DELETE", `/v2/zones/${encodeURIComponent(params.zoneId)}/recordsets/${encodeURIComponent(recordSetId)}`);
-          }
-        } else {
-          // 原 RecordSet 只有这 1 项或单值，直接删除原 RecordSet
-          await this.request("DELETE", `/v2/zones/${encodeURIComponent(params.zoneId)}/recordsets/${encodeURIComponent(recordSetId)}`);
-        }
+        await this.deleteDnsRecord(params.zoneId, valueRef ? rawId : await huaweiValueId(recordSetId, values[targetIdx]));
       } catch (cleanErr) {
         console.warn("清理华为云原解析记录失败（新记录已成功添加）:", cleanErr);
       }
@@ -1131,74 +1135,40 @@ export class HuaweiCloudClient {
     const formattedVal = formatHuaweiRecordContent(type, params.content, params.priority);
     const safeTtl = Number(params.ttl) >= 300 ? Number(params.ttl) : (Number(existing.ttl) >= 300 ? Number(existing.ttl) : 300);
 
-    if (targetIdx >= 0) {
-      // 多值展开的某一行：只替换对应下标的值，去重保留同组其余值
-      const records = Array.isArray(existing.records) ? [...existing.records] : [];
-      if (targetIdx < records.length) {
-        records[targetIdx] = formattedVal;
-      } else {
-        records.push(formattedVal);
-      }
-      const uniqueRecords = Array.from(new Set(records));
-      const putBody: Record<string, unknown> = {
-        ttl: safeTtl,
-        records: uniqueRecords,
-      };
-
-      await this.request("PUT", `/v2/zones/${encodeURIComponent(params.zoneId)}/recordsets/${encodeURIComponent(recordSetId)}`, {
-        body: putBody,
-      });
-      return { success: true };
-    }
-
-    // 单值记录集：直接覆盖（保留原有合法 fqdn 与线路）
-    const singlePutBody: Record<string, unknown> = {
+    const records = values.map((value, index) => index === targetIdx ? formattedVal : value);
+    const putBody = {
       ttl: safeTtl,
-      records: [formattedVal],
+      records: [...new Set(records)],
     };
 
     await this.request("PUT", `/v2/zones/${encodeURIComponent(params.zoneId)}/recordsets/${encodeURIComponent(recordSetId)}`, {
-      body: singlePutBody,
+      body: putBody,
     });
     return { success: true };
   }
 
-  /**
-   * 删除 DNS 解析记录
-   *
-   * NOTE: record_id 若形如 `<uuid>#<idx>` 且 Recordset 包含多个记录值时，只剔除对应下标的值，
-   * 剩余值通过 PUT 保留；只有当记录集仅剩最后 1 个值或无下标时才真正发 DELETE。
-   */
-  async deleteDnsRecord(zoneId: string | number, recordId: string | number): Promise<ActionResponse> {
-    const rawId = String(recordId);
-    const [recordSetId, idxStr] = rawId.split("#");
-    const targetIdx = idxStr !== undefined && idxStr !== "" ? parseInt(idxStr, 10) : -1;
-
-    if (targetIdx >= 0) {
-      // 多值展开的某一行：只剔除该行对应的值；若只剩最后 1 个值则直接删整条
-      const existing = await this.getRecordSetById(zoneId, recordSetId);
-      if (existing && Array.isArray(existing.records) && existing.records.length > 1) {
-        const records = [...existing.records];
-        if (targetIdx < records.length) {
-          records.splice(targetIdx, 1);
-          const putRemainBody: Record<string, unknown> = {
-            ttl: Number(existing.ttl) || 300,
-            records,
-          };
-          await this.request("PUT", `/v2/zones/${encodeURIComponent(String(zoneId))}/recordsets/${encodeURIComponent(recordSetId)}`, {
-            body: putRemainBody,
-          });
-          return { success: true };
-        }
-      }
+  private confirmedRecords(recordSet: HuaweiRecordSet): string[] {
+    if (!Array.isArray(recordSet.records) || !recordSet.records.length || recordSet.records.some(value => typeof value !== "string")) {
+      throw staleHuaweiValue();
     }
+    return recordSet.records;
+  }
 
-
-    // 单值或最后一条值：删除整条 RecordSet
-    await this.request(
-      "DELETE",
-      `/v2/zones/${encodeURIComponent(String(zoneId))}/recordsets/${encodeURIComponent(recordSetId)}`
-    );
+  /** Only a fresh, unambiguous value match may authorize deleting a RecordSet. */
+  async deleteDnsRecord(zoneId: string | number, recordId: string | number): Promise<ActionResponse> {
+    const ref = huaweiValuePattern.exec(String(recordId));
+    if (!ref) throw staleHuaweiValue();
+    const [, recordSetId, digest] = ref;
+    const existing = await this.getRecordSetById(zoneId, recordSetId);
+    if (!existing) throw staleHuaweiValue();
+    const values = this.confirmedRecords(existing);
+    const target = await findHuaweiValue(values, digest);
+    const path = `/v2/zones/${encodeURIComponent(String(zoneId))}/recordsets/${encodeURIComponent(recordSetId)}`;
+    if (values.length === 1) await this.request("DELETE", path);
+    else {
+      if (!Number.isInteger(existing.ttl) || existing.ttl <= 0) throw staleHuaweiValue();
+      await this.request("PUT", path, { body: { ttl: existing.ttl, records: values.filter((_, i) => i !== target) } });
+    }
     return { success: true };
   }
 }

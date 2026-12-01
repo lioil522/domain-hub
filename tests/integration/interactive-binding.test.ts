@@ -85,6 +85,63 @@ test("an ambiguous Huawei write is not replayed against another endpoint", async
   await assert.rejects(() => new HuaweiCloudClient("test-access","test-secret").createZone(host), /结果未确认/);
   assert.equal(send.mock.callCount(),1);
 });
+test("a stale Huawei value index must not delete the entire RecordSet", async t => {
+  const records = ["192.0.2.10", "192.0.2.20"], mutations: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    if (init.method === "GET") return Response.json({ id: "rr", name: "fixture.example.", type: "A", ttl: 600, records });
+    mutations.push(String(init.method));
+    return new Response(null, { status: 204 });
+  });
+  const client = new HuaweiCloudClient("fixture-key", "fixture-secret", "dns.myhuaweicloud.com");
+  await assert.rejects(() => client.deleteDnsRecord("zone", "rr#2"), /刷新/);
+  assert.deepEqual(mutations, []);
+});
+test("Huawei batch deletes selected values after index shifts and leaves the remaining values and metadata", async t => {
+  const f = await fixture(t, "huaweicloud");
+  await f.manager.executeRaw("UPDATE domains_cache SET remote_id='zone' WHERE id=42");
+  let rr = { id: "rr", name: "fixture.example.", type: "A", line: "default_view", ttl: 900,
+    records: ["192.0.2.10", "192.0.2.20", "192.0.2.30"] };
+  const methods: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
+    const endpoint = new URL(input).pathname;
+    if (init.method === "GET") return Response.json(endpoint.endsWith("/rr") ? rr : { recordsets: [rr] });
+    methods.push(String(init.method));
+    assert.equal(init.method, "PUT");
+    const {records, ttl, ...other} = JSON.parse(String(init.body));
+    assert.equal(ttl, rr.ttl);
+    assert.deepEqual(other, {});
+    rr = { ...rr, records };
+    return Response.json(rr);
+  });
+  await f.manager.setCache(dnsKey, JSON.stringify([{id: "rr#0", type: "A", content: rr.records[0]}]));
+  const r = await f.call("domains/42/dns");
+  const { records } = await r.json() as { records: { id: string; content: string }[] };
+  assert.equal(records.length, 3, "legacy cache must be refreshed");
+  const result = await f.call("domains/42/dns/batch-delete", "POST", { records: [records[0], records[2]] });
+  const counts = await result.json() as { success_count: number; fail_count: number };
+  assert.deepEqual([counts.success_count, counts.fail_count], [2, 0]);
+  assert.deepEqual(rr.records, ["192.0.2.20"]);
+  assert.deepEqual(methods, ["PUT", "PUT"]);
+  assert.equal(rr.line, "default_view");
+  const stale = await f.call(`domains/42/dns/${encodeURIComponent(records[2].id)}`, "DELETE");
+  assert.equal(stale.status, 400);
+  assert.deepEqual(rr.records, ["192.0.2.20"]);
+  assert.deepEqual(methods, ["PUT", "PUT"]);
+});
+test("a Huawei value whose recordset cannot be read must cause no upstream writes", async t => {
+  const client = new HuaweiCloudClient("fixture-key", "fixture-secret", "dns.myhuaweicloud.com");
+  let readable = true;
+  const writes: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_input: string, init: RequestInit) => {
+    if (init.method !== "GET") { writes.push(String(init.method)); return new Response(null, { status: 204 }); }
+    return readable ? Response.json({recordsets: [{id: "rr", name: "fixture.example.", type: "A", ttl: 600, records: ["192.0.2.10"]}]})
+      : Response.json({error_code: "fixture"}, {status: 503});
+  });
+  const record = (await client.listDnsRecords("zone")).records![0];
+  readable = false;
+  await assert.rejects(() => client.deleteDnsRecord("zone", record.id), /刷新/);
+  assert.deepEqual(writes, []);
+});
 test("cache hit needs neither a decrypted client nor an upstream request", async t => {
   const f = await fixture(t);
   await f.manager.executeRaw("UPDATE accounts SET api_secret='fixture-unreadable' WHERE id=1");

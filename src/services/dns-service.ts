@@ -4,6 +4,7 @@ import { createDnsProviderAdapter } from "../providers/adapters";
 import { computeDnsState } from "../dns-provider";
 import type { DnsRecordInput } from "../types/dns";
 import { resolveDnsRemoteId } from "./dns-operations";
+import { isHuaweiValueId } from "../huaweicloud";
 
 /** One service per request, shared by every batch item and the post-write read. */
 export class DnsService {
@@ -23,7 +24,10 @@ export class DnsService {
     if (!force) {
       const raw = await this.op.cache(this.key);
       if (raw) {
-        try { const records: unknown = JSON.parse(raw); if (Array.isArray(records)) return records; } catch { /* fetch on invalid cache */ }
+        try {
+          const records: unknown = JSON.parse(raw);
+          if (Array.isArray(records) && (this.op.provider !== "huaweicloud" || records.every(r => isHuaweiValueId(r?.id)))) return records;
+        } catch { /* fetch on invalid cache */ }
       }
     }
     const records = await this.records();
